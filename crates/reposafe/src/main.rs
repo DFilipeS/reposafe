@@ -196,10 +196,11 @@ fn network_options(cli: &Cli, settings: &Settings) -> Result<NetworkOptions, Str
     if let Some(limit) = cli.per_host_limit {
         options.per_host_limit = limit.get();
     }
-    if Instant::now().checked_add(options.timeout).is_none() {
+    if options.timeout > NetworkOptions::MAX_TIMEOUT {
         return Err(format!(
-            "a network timeout of {}s is longer than this system can count",
-            options.timeout.as_secs()
+            "a network timeout of {}s is longer than the limit of {}s",
+            options.timeout.as_secs(),
+            NetworkOptions::MAX_TIMEOUT.as_secs()
         ));
     }
     Ok(options)

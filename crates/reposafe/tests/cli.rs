@@ -732,6 +732,7 @@ fn network_flags_set_the_timeout_and_reject_zero() {
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         for bad in [
             ["--network-timeout", "0"],
+            ["--network-timeout", "100000"],
             ["--network-timeout", "1e19"],
             ["--network-timeout", "inf"],
             ["--per-host-limit", "0"],

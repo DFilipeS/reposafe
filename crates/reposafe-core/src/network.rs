@@ -24,6 +24,11 @@ pub struct NetworkOptions {
     pub per_host_limit: usize,
 }
 
+impl NetworkOptions {
+    /// The longest `timeout` allowed: a day. Clocks differ in how far ahead they can count.
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+}
+
 impl Default for NetworkOptions {
     fn default() -> Self {
         Self {
