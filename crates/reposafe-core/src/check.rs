@@ -197,7 +197,7 @@ fn run_checks(
         }
     }
 
-    let remotes = config.remotes();
+    let remotes = config.remotes(git, path)?;
     findings.extend(local_remote::findings(path, &remotes));
     let is_bare = location.kind == RepoKind::Bare;
     let refs = if is_bare || !remotes.is_empty() {

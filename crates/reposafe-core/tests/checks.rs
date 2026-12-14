@@ -1250,3 +1250,56 @@ fn work_left_by_a_deleted_worktree_is_at_risk() {
         vec![FindingKind::Staged, FindingKind::DetachedHead]
     );
 }
+
+#[test]
+fn push_rewrites_from_included_config_are_resolved_by_git() {
+    let fx = Fixture::new();
+    let repo = fx.repo("included-rules");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+    );
+    let target = fx.remotes.join("repo");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", target.to_str().unwrap()],
+    );
+    let local = format!("{}/", fx.remotes.to_str().unwrap().replace('\\', "/"));
+    let rule = format!("url.{local}.pushInsteadOf");
+    git(&repo, &["config", &rule, "https://unrelated.invalid/"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "url.https://other.invalid/.pushInsteadOf",
+            "https://example.invalid/",
+        ],
+    );
+    let rules = fx.remotes.join("rules");
+    git(
+        &repo,
+        &[
+            "config",
+            "--file",
+            rules.to_str().unwrap(),
+            &rule,
+            "https://example.invalid/",
+        ],
+    );
+    git(&repo, &["config", "include.path", rules.to_str().unwrap()]);
+    let pushes = git(&repo, &["remote", "get-url", "--push", "--all", "origin"]);
+    assert_eq!(pushes.trim(), format!("{local}repo"));
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::LocalRemote);
+    assert_eq!(
+        f.message,
+        "Remote origin is a folder on the same disk as this repo"
+    );
+    assert_eq!(f.details, vec![format!("{local}repo")]);
+}

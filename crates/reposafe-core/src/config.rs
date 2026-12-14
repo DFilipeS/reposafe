@@ -68,8 +68,66 @@ impl RepoConfig {
         }
     }
 
-    pub fn remotes(&self) -> Vec<Remote> {
-        // (name, urls, pushurls) in the order Git reads them.
+    /// Each remote's fetch and push URLs. Git rewrites URLs with `url.<base>.insteadOf` and
+    /// `pushInsteadOf` rules whose precedence depends on config order and includes, so for a
+    /// remote that any such rule could match, Git resolves them: one or two `git remote get-url`
+    /// calls. Other remotes' URLs are read from the config as they are, at no cost.
+    pub fn remotes(&self, git: &Git, repo: &Path) -> Result<Vec<Remote>, GitError> {
+        // Git applies a rule only to URLs that start with its value.
+        let prefixes: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|(_, key, _)| {
+                key.starts_with("url.")
+                    && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+            })
+            .map(|(_, _, value)| value.as_str())
+            .collect();
+        let mut remotes = Vec::new();
+        for (name, urls, pushurls) in self.raw_remotes() {
+            let rewritten = urls
+                .iter()
+                .chain(&pushurls)
+                .any(|url| prefixes.iter().any(|p| url.starts_with(p)));
+            let (fetch_urls, push_urls) = if rewritten {
+                let get_url = |push: bool| -> Result<Vec<String>, GitError> {
+                    let mut args = vec!["remote", "get-url", "--all"];
+                    if push {
+                        args.push("--push");
+                    }
+                    args.extend(["--", name]);
+                    let out = git.run(repo, args)?;
+                    Ok(dedup(
+                        String::from_utf8_lossy(&out).lines().map(String::from),
+                    ))
+                };
+                // Without a `url`, Git fetches from a path named like the remote; skip that.
+                let fetch = if urls.is_empty() {
+                    Vec::new()
+                } else {
+                    get_url(false)?
+                };
+                (fetch, get_url(true)?)
+            } else {
+                let fetch = dedup(urls.iter().map(|u| u.to_string()));
+                let push = if pushurls.is_empty() {
+                    fetch.clone()
+                } else {
+                    dedup(pushurls.iter().map(|u| u.to_string()))
+                };
+                (fetch, push)
+            };
+            remotes.push(Remote {
+                name: name.to_string(),
+                fetch_urls,
+                push_urls,
+            });
+        }
+        Ok(remotes)
+    }
+
+    /// `(name, urls, pushurls)` for each remote with a URL, in the order Git reads them.
+    fn raw_remotes(&self) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
         let mut raw: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
         for (_, key, value) in &self.entries {
             let Some((name, var)) = key
@@ -95,54 +153,7 @@ impl RepoConfig {
                 entry.2.push(value);
             }
         }
-        raw.into_iter()
-            .map(|(name, urls, pushurls)| {
-                let fetch_urls = dedup(urls.iter().map(|u| self.rewrite_url(u, ".insteadof")));
-                let push_urls = if !pushurls.is_empty() {
-                    dedup(pushurls.iter().map(|u| self.rewrite_url(u, ".insteadof")))
-                } else {
-                    let aliased: Vec<String> = urls
-                        .iter()
-                        .filter_map(|u| {
-                            let push = self.rewrite_url(u, ".pushinsteadof");
-                            (push != *u).then_some(push)
-                        })
-                        .collect();
-                    if aliased.is_empty() {
-                        fetch_urls.clone()
-                    } else {
-                        dedup(aliased.into_iter())
-                    }
-                };
-                Remote {
-                    name: name.to_string(),
-                    fetch_urls,
-                    push_urls,
-                }
-            })
-            .collect()
-    }
-
-    /// Applies the longest matching `url.<base><suffix>` prefix, as Git does. Of equally long
-    /// prefixes, Git keeps the first one in config order.
-    fn rewrite_url(&self, url: &str, suffix: &str) -> String {
-        self.entries
-            .iter()
-            .filter_map(|(_, key, prefix)| {
-                let base = key.strip_prefix("url.")?.strip_suffix(suffix)?;
-                url.starts_with(prefix.as_str()).then_some((base, prefix))
-            })
-            .fold(
-                None,
-                |best: Option<(&str, &String)>, (base, prefix)| match best {
-                    Some((_, kept)) if kept.len() >= prefix.len() => best,
-                    _ => Some((base, prefix)),
-                },
-            )
-            .map_or_else(
-                || url.to_string(),
-                |(base, prefix)| format!("{base}{}", &url[prefix.len()..]),
-            )
+        raw
     }
 
     /// `-c` arguments that switch off every filter driver the repo's own config defines.
@@ -198,93 +209,49 @@ mod tests {
         RepoConfig::parse(text.replace('|', "\0").as_bytes())
     }
 
-    fn remote(name: &str, fetch: &[&str], push: &[&str]) -> Remote {
-        Remote {
-            name: name.into(),
-            fetch_urls: fetch.iter().map(|u| u.to_string()).collect(),
-            push_urls: push.iter().map(|u| u.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn remotes_apply_the_longest_insteadof_and_keep_subsection_case() {
-        let c = config(
-            "global|url.https://github.com/.insteadof\ngh:|\
-             global|url.https://example.com/.insteadof\ng|\
-             local|remote.Up.Stream.url\ngh:me/app.git|\
-             local|remote.Up.Stream.pushurl\ngh:me/app.git|\
-             local|remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*|\
-             local|remote.backup.pushurl\n/mnt/backup/app.git|",
-        );
-        let gh = "https://github.com/me/app.git";
-        assert_eq!(
-            c.remotes(),
-            vec![
-                remote("Up.Stream", &[gh], &[gh]),
-                remote("backup", &[], &["/mnt/backup/app.git"]),
-            ]
-        );
-    }
-
-    #[test]
-    fn push_urls_follow_gits_precedence() {
-        let c = config(
-            "global|url./mnt/usb/.pushinsteadof\nhttps://host/|\
-             global|url.https://mirror/.insteadof\nhttps://host/|\
-             local|remote.a.url\nhttps://host/a.git|\
-             local|remote.a.url\nhttps://other/a.git|\
-             local|remote.b.url\nhttps://host/b.git|\
-             local|remote.b.pushurl\nhttps://host/b-push.git|\
-             local|remote.c.url\nhttps://other/c.git|",
-        );
-        assert_eq!(
-            c.remotes(),
-            vec![
-                // Only URLs that pushInsteadOf rewrites are pushed to.
-                remote(
-                    "a",
-                    &["https://mirror/a.git", "https://other/a.git"],
-                    &["/mnt/usb/a.git"]
-                ),
-                // An explicit pushurl wins over pushInsteadOf, and insteadOf applies to it.
-                remote(
-                    "b",
-                    &["https://mirror/b.git"],
-                    &["https://mirror/b-push.git"]
-                ),
-                remote("c", &["https://other/c.git"], &["https://other/c.git"]),
-            ]
-        );
-    }
-
-    /// Reads each case's URLs back from Git itself and compares.
+    /// Reads each case's URLs back from Git itself and compares, with and without rewrite rules.
     #[test]
     fn urls_match_git_remote_get_url() {
         use crate::fixture::{Fixture, git};
         let fx = Fixture::new();
-        let repo = fx.local_repo("urls");
-        for (key, value) in [
+        let remotes = [
+            ("remote.a.url", "https://host/a.git"),
+            ("remote.a.url", "https://other/a.git"),
+            ("remote.b.url", "https://host/b.git"),
+            ("remote.Up.Stream.url", "https://host/c.git"),
+            ("remote.Up.Stream.pushurl", "https://host/c-push.git"),
+        ];
+        let rules = [
             ("url./first/.insteadOf", "https://host/"),
             ("url./second/.insteadOf", "https://host/"),
             ("url./push-first/.pushInsteadOf", "https://host/"),
             ("url./push-second/.pushInsteadOf", "https://host/"),
             ("url./longer/.pushInsteadOf", "https://host/b"),
-            ("remote.a.url", "https://host/a.git"),
-            ("remote.b.url", "https://host/b.git"),
-            ("remote.c.url", "https://host/c.git"),
-            ("remote.c.pushurl", "https://host/c-push.git"),
-        ] {
-            git(&repo, &["config", "--add", key, value]);
+        ];
+        for (name, with_rules) in [("plain", false), ("rules", true)] {
+            let repo = fx.local_repo(name);
+            let rules = if with_rules { &rules[..] } else { &[] };
+            for (key, value) in rules.iter().chain(&remotes) {
+                git(&repo, &["config", "--add", key, value]);
+            }
+            let git_runner = Git::detect().unwrap();
+            let config = RepoConfig::read(&git_runner, &repo).unwrap();
+            check_against_git(&config, &git_runner, &repo);
         }
-        let config = RepoConfig::read(&Git::detect().unwrap(), &repo).unwrap();
-        for remote in config.remotes() {
+    }
+
+    fn check_against_git(config: &RepoConfig, runner: &Git, repo: &Path) {
+        use crate::fixture::git;
+        let remotes = config.remotes(runner, repo).unwrap();
+        assert_eq!(remotes.len(), 3);
+        for remote in remotes {
             let urls = |push: bool| -> Vec<String> {
                 let mut args = vec!["remote", "get-url", "--all"];
                 if push {
                     args.push("--push");
                 }
                 args.push(&remote.name);
-                git(&repo, &args).lines().map(String::from).collect()
+                git(repo, &args).lines().map(String::from).collect()
             };
             assert_eq!(remote.fetch_urls, urls(false), "{}", remote.name);
             assert_eq!(remote.push_urls, urls(true), "{}", remote.name);
