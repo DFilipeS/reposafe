@@ -56,7 +56,12 @@ pub enum Overall {
     AtRisk,
     /// Something couldn't be checked: a repo is not verified or a folder couldn't be read.
     NotVerified,
-    /// Every repo found was checked and nothing is at risk or unverified.
+    /// Nothing is at risk or unverified, but some repos need a look or hold accepted findings.
+    NeedsReview {
+        review: usize,
+        acknowledged: usize,
+    },
+    /// Every repo found was checked and each one is safe.
     Safe,
 }
 
@@ -194,12 +199,19 @@ impl RepoList {
             ScanState::Cancelled => Overall::Cancelled,
             ScanState::Finished => {
                 let unchecked = self.tally.unchecked();
+                let (review, acknowledged) =
+                    (self.count(Level::Review), self.count(Level::Acknowledged));
                 if !unchecked.is_empty() {
                     Overall::Incomplete(unchecked)
                 } else if self.count(Level::AtRisk) > 0 {
                     Overall::AtRisk
                 } else if self.count(Level::NotVerified) > 0 || !self.walk_errors.is_empty() {
                     Overall::NotVerified
+                } else if review + acknowledged > 0 {
+                    Overall::NeedsReview {
+                        review,
+                        acknowledged,
+                    }
                 } else {
                     Overall::Safe
                 }
@@ -510,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_scan_is_safe_only_when_finished_complete_and_readable() {
-        let safe = || report("/ok", None, &[REVIEW]);
+        let safe = || report("/ok", None, &[]);
         assert_eq!(RepoList::new(Vec::new()).overall(), Overall::Idle);
         assert_eq!(scanned(vec![safe()]).overall(), Overall::Safe);
 
@@ -549,6 +561,43 @@ mod tests {
         assert_eq!(
             scanned(vec![report("/x", None, &[NOT_VERIFIED, AT_RISK])]).overall(),
             Overall::AtRisk
+        );
+    }
+
+    #[test]
+    fn review_and_acknowledged_rows_are_never_all_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let accepted = dir.path().join("accepted");
+        std::fs::create_dir(&accepted).unwrap();
+        let mut list = RepoList::new(vec![Acknowledgement {
+            path: accepted.clone(),
+            all: true,
+            kinds: vec![],
+            reason: "scratch".into(),
+        }]);
+        list.start_scan();
+        for report in [
+            report("/safe", None, &[]),
+            report("/review-1", None, &[REVIEW]),
+            report("/review-2", None, &[REVIEW]),
+            report(accepted.to_str().unwrap(), None, &[AT_RISK]),
+        ] {
+            list.apply(ScanEvent::Checked(report));
+        }
+        list.finish_scan();
+        assert_eq!(
+            list.overall(),
+            Overall::NeedsReview {
+                review: 2,
+                acknowledged: 1
+            }
+        );
+        assert_eq!(
+            scanned(vec![report("/r", None, &[REVIEW])]).overall(),
+            Overall::NeedsReview {
+                review: 1,
+                acknowledged: 0
+            }
         );
     }
 

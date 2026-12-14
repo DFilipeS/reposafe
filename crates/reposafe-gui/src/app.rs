@@ -211,6 +211,21 @@ fn count_of(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Names the Review and Acknowledged repos separately, leaving out a kind with none.
+fn needs_review_title(review: usize, acknowledged: usize) -> String {
+    let mut parts = Vec::new();
+    if review > 0 {
+        parts.push(format!("{} to review", count_of(review, "repo", "repos")));
+    }
+    if acknowledged > 0 {
+        parts.push(format!(
+            "{} acknowledged",
+            count_of(acknowledged, "repo", "repos")
+        ));
+    }
+    format!("Nothing at risk, but not all safe: {}", parts.join(", "))
+}
+
 fn branch_label(report: &RepoReport) -> String {
     match &report.branch {
         Some(branch) => branch.clone(),
@@ -895,6 +910,16 @@ impl ReposafeApp {
                 theme.warning,
                 "Nothing proven at risk, but not everything could be checked".into(),
                 vec![],
+            ),
+            Overall::NeedsReview {
+                review,
+                acknowledged,
+            } => (
+                theme.info,
+                needs_review_title(review, acknowledged),
+                vec![
+                    "Review: files you may want, such as ignored files. Acknowledged: findings you accepted in the config.".into(),
+                ],
             ),
             Overall::Safe => (
                 theme.success,
