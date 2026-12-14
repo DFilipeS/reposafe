@@ -210,6 +210,10 @@ pub struct RepoReport {
     pub branch: Option<String>,
     pub verdict: Level,
     pub findings: Vec<Finding>,
+    /// The repo's other working trees when it was checked: its linked worktrees, or its main
+    /// working tree for a linked one. Empty for a repo without linked worktrees.
+    #[serde(skip)]
+    pub worktrees: Vec<PathBuf>,
 }
 
 impl RepoReport {
@@ -220,6 +224,7 @@ impl RepoReport {
             branch,
             verdict: Level::Safe,
             findings,
+            worktrees: Vec::new(),
         };
         report.update_verdict();
         report

@@ -537,3 +537,58 @@ fn dropping_the_events_stops_the_scan() {
         "a cancelled scan made {after_cancel} git calls, a full one {full}"
     );
 }
+
+#[test]
+fn checking_one_repo_reports_a_worktree_list_it_cant_trust_like_a_scan() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--lock", "--detach", "../linked"],
+    );
+    let moved = fx.remotes.join("moved");
+    std::fs::rename(fx.scan_root.join("linked"), &moved).unwrap();
+
+    let scanned = scan_all(std::slice::from_ref(&repo));
+    let git_ = Git::detect().unwrap();
+    let network = reposafe_core::Network::new(git_.clone(), Default::default());
+    let location = reposafe_core::RepoLocation {
+        path: repo.clone(),
+        kind: RepoKind::WorkTree,
+    };
+    let checked = reposafe_core::check_repo_with(&git_, &network, location, &Default::default());
+    assert_eq!(
+        summary(std::slice::from_ref(&checked)),
+        summary(&scanned),
+        "checking the repo alone must judge it as the scan did"
+    );
+    assert!(
+        checked
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Unreadable),
+        "{checked:?}"
+    );
+}
+
+#[test]
+fn checking_one_repo_returns_its_worktrees() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    add_worktree(&repo, &fx.scan_root.join("app-fix"), "fix");
+    let git_ = Git::detect().unwrap();
+    let network = reposafe_core::Network::new(git_.clone(), Default::default());
+    let location = reposafe_core::RepoLocation {
+        path: repo.clone(),
+        kind: RepoKind::WorkTree,
+    };
+    let (report, related) =
+        reposafe_core::check_repo_and_worktrees(&git_, &network, location, &Default::default());
+    let fix = std::fs::canonicalize(fx.scan_root.join("app-fix")).unwrap();
+    let fix = dunce::simplified(&fix).to_path_buf();
+    assert_eq!(
+        related.iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&fix)
+    );
+    assert_eq!(report.worktrees, [fix]);
+}

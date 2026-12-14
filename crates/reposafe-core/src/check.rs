@@ -35,7 +35,18 @@ pub fn check_repo_with(
     location: RepoLocation,
     options: &CheckOptions,
 ) -> RepoReport {
-    let pending = start_check(git, location, options, network.options().offline);
+    check_repo_and_worktrees(git, network, location, options).0
+}
+
+/// [`check_repo_with`], also returning the repo's other working trees, which a scan checks too.
+/// Checking one repo again this way judges it exactly as a scan does.
+pub fn check_repo_and_worktrees(
+    git: &Git,
+    network: &Network,
+    location: RepoLocation,
+    options: &CheckOptions,
+) -> (RepoReport, Vec<RepoLocation>) {
+    let (pending, related) = start_repo_check(git, location, options, network.options().offline);
     let servers = pending
         .urls()
         .into_iter()
@@ -44,7 +55,26 @@ pub fn check_repo_with(
             (url, status)
         })
         .collect();
-    pending.finish(git, &servers)
+    (pending.finish(git, &servers), related)
+}
+
+/// [`start_check`], plus what the repo's linked worktrees say about it: returns the check and
+/// the repo's other working trees, which need checking too. A worktree list that can't be read
+/// is a finding, so the repo is never shown safe without its worktrees.
+pub fn start_repo_check(
+    git: &Git,
+    location: RepoLocation,
+    options: &CheckOptions,
+    offline: bool,
+) -> (PendingCheck, Vec<RepoLocation>) {
+    let (related, problem) = related_repos(git, &location);
+    let mut pending = start_check(git, location, options, offline);
+    if let Some(finding) = problem {
+        pending.push_finding(finding);
+    }
+    pending.worktrees = related.iter().map(|r| r.path.clone()).collect();
+    pending.worktrees.sort();
+    (pending, related)
 }
 
 /// Runs the checks that need no server. [`PendingCheck::finish`] does the rest once the
@@ -65,6 +95,7 @@ pub fn start_check(
         findings,
         refs,
         offline,
+        worktrees: Vec::new(),
     }
 }
 
@@ -75,6 +106,7 @@ pub struct PendingCheck {
     findings: Vec<Finding>,
     refs: Option<RefsToCheck>,
     offline: bool,
+    worktrees: Vec<std::path::PathBuf>,
 }
 
 struct RefsToCheck {
@@ -122,13 +154,21 @@ impl PendingCheck {
 
     /// Compares local work with what the servers reported, keyed by URL as in
     /// [`PendingCheck::urls`].
-    pub fn finish(self, git: &Git, servers: &HashMap<String, Arc<RemoteStatus>>) -> RepoReport {
+    pub fn finish(mut self, git: &Git, servers: &HashMap<String, Arc<RemoteStatus>>) -> RepoReport {
+        let worktrees = std::mem::take(&mut self.worktrees);
+        let mut report = self.finish_report(git, servers);
+        report.worktrees = worktrees;
+        report
+    }
+
+    fn finish_report(self, git: &Git, servers: &HashMap<String, Arc<RemoteStatus>>) -> RepoReport {
         let Self {
             location,
             branch,
             mut findings,
             refs,
             offline,
+            worktrees: _,
         } = self;
         let Some(to_check) = refs else {
             return RepoReport::new(location, branch, findings);

@@ -6,7 +6,7 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
-use crate::check::{CheckOptions, PendingCheck, related_repos, start_check};
+use crate::check::{CheckOptions, PendingCheck, start_repo_check};
 use crate::git::Git;
 use crate::ignored::IgnoredFilesOptions;
 use crate::model::{RepoLocation, ScanEvent};
@@ -187,7 +187,12 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                 }
                 let (pending, servers) = match job {
                     Job::Check(location) => {
-                        let (related, problem) = related_repos(&git, &location);
+                        let check = CheckOptions {
+                            walk: options.walk.clone(),
+                            ignored_files: options.ignored_files.clone(),
+                        };
+                        let offline = network.options().offline;
+                        let (pending, related) = start_repo_check(&git, location, &check, offline);
                         for related in related {
                             let root = related.path.clone();
                             // Walked before this repo counts as checked, so the queue can't
@@ -197,15 +202,6 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                             {
                                 walk_into(&queue, std::slice::from_ref(&root), &options.walk);
                             }
-                        }
-                        let check = CheckOptions {
-                            walk: options.walk.clone(),
-                            ignored_files: options.ignored_files.clone(),
-                        };
-                        let offline = network.options().offline;
-                        let mut pending = start_check(&git, location, &check, offline);
-                        if let Some(finding) = problem {
-                            pending.push_finding(finding);
                         }
                         let urls = pending.urls();
                         if !urls.is_empty() {
