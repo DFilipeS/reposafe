@@ -1,5 +1,6 @@
 //! Scanner and checks behind reposafe.
 
+pub mod acknowledge;
 pub mod check;
 mod config;
 #[cfg(feature = "fixture")]
@@ -12,8 +13,10 @@ mod local_remote;
 pub mod model;
 mod refs;
 pub mod scan;
+pub mod settings;
 pub mod walk;
 
+pub use acknowledge::{Acknowledgement, append_acknowledgement, apply_acknowledgements};
 pub use check::{CheckOptions, check_repo, check_repo_with};
 pub use git::{Git, GitError, GitVersion};
 pub use ignored::{DEFAULT_REBUILDABLE, IgnoredFilesOptions};
@@ -21,4 +24,5 @@ pub use model::{
     Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport, ScanEvent, WalkError,
 };
 pub use scan::{ScanOptions, scan};
+pub use settings::{Settings, SettingsError};
 pub use walk::WalkOptions;

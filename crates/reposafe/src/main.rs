@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::Parser;
 use reposafe_core::{
-    Git, IgnoredFilesOptions, Level, RepoReport, ScanEvent, ScanOptions, WalkError, WalkOptions,
+    Git, IgnoredFilesOptions, Level, RepoReport, ScanEvent, ScanOptions, Settings, WalkError,
+    apply_acknowledgements, settings,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -23,9 +24,13 @@ const EXIT_ERROR: u8 = 3;
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// Folders to scan for repositories
-    #[arg(required = true, value_name = "ROOT")]
+    /// Folders to scan for repositories [default: `roots` in the config file]
+    #[arg(value_name = "ROOT")]
     roots: Vec<PathBuf>,
+
+    /// Read settings from this file instead of the one in the OS config folder
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
 
     /// List safe repos too
     #[arg(long)]
@@ -90,6 +95,7 @@ fn init_logging(verbose: u8) {
 struct Outcome {
     reports: Vec<RepoReport>,
     walk_errors: Vec<WalkError>,
+    warnings: Vec<String>,
     elapsed: Duration,
 }
 
@@ -97,8 +103,25 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let git = Git::detect().map_err(|e| e.to_string())?;
     tracing::debug!(version = %git.version(), "found git");
 
+    let settings = Settings::load(cli.config.as_deref()).map_err(|e| e.to_string())?;
+    let given = if cli.roots.is_empty() {
+        &settings.roots
+    } else {
+        &cli.roots
+    };
+    if given.is_empty() {
+        let hint = match (&settings.file, settings::default_path()) {
+            (Some(file), _) => format!("or set `roots` in {}", file.display()),
+            (None, Some(file)) => format!("or set `roots` in {}", file.display()),
+            (None, None) => String::new(),
+        };
+        return Err(format!(
+            "no folders to scan: pass one or more folders {hint}"
+        ));
+    }
+
     let mut roots = Vec::new();
-    for root in &cli.roots {
+    for root in given {
         let path =
             dunce::canonicalize(root).map_err(|e| format!("can't scan {}: {e}", root.display()))?;
         if !path.is_dir() {
@@ -109,19 +132,29 @@ fn run(cli: &Cli) -> Result<u8, String> {
 
     let options = ScanOptions {
         roots: roots.clone(),
-        walk: WalkOptions {
+        walk: reposafe_core::WalkOptions {
             cross_filesystems: cli.cross_filesystems,
-            ..WalkOptions::default()
+            ..settings.walk_options()
         },
         workers: cli.jobs.map_or(0, NonZeroUsize::get),
         ignored_files: IgnoredFilesOptions::default()
             .extend_rebuildable(cli.rebuildable.iter().cloned()),
     };
-    let outcome = collect(reposafe_core::scan(git.clone(), options));
+    let mut outcome = collect(reposafe_core::scan(git.clone(), options));
+    let file = settings.file.as_deref().map(|f| f.display().to_string());
+    for entry in apply_acknowledgements(&mut outcome.reports, &settings.acknowledge) {
+        let warning = format!(
+            "{}acknowledge entry for {} matches no scanned repo",
+            file.as_ref().map_or(String::new(), |f| format!("{f}: ")),
+            entry.path.display()
+        );
+        eprintln!("warning: {warning}");
+        outcome.warnings.push(warning);
+    }
     let code = exit_code(&outcome);
 
     if cli.json {
-        print_json(&git, &roots, &outcome, code);
+        print_json(&git, &roots, settings.file.as_deref(), &outcome, code);
     } else {
         print_text(cli.all, &outcome).map_err(|e| e.to_string())?;
     }
@@ -150,6 +183,7 @@ fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
     Outcome {
         reports,
         walk_errors,
+        warnings: Vec::new(),
         elapsed: start.elapsed(),
     }
 }
@@ -286,7 +320,13 @@ fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
     writeln!(out)
 }
 
-fn print_json(git: &Git, roots: &[PathBuf], outcome: &Outcome, code: u8) {
+fn print_json(
+    git: &Git,
+    roots: &[PathBuf],
+    config_file: Option<&std::path::Path>,
+    outcome: &Outcome,
+    code: u8,
+) {
     let count = |level| {
         outcome
             .reports
@@ -298,6 +338,8 @@ fn print_json(git: &Git, roots: &[PathBuf], outcome: &Outcome, code: u8) {
         "schemaVersion": SCHEMA_VERSION,
         "gitVersion": git.version().to_string(),
         "roots": roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>(),
+        "configFile": config_file.map(|f| f.to_string_lossy()),
+        "warnings": outcome.warnings,
         "summary": {
             "repos": outcome.reports.len(),
             "atRisk": count(Level::AtRisk),
