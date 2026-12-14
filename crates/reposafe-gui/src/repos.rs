@@ -574,7 +574,13 @@ mod tests {
     #[test]
     fn acknowledging_writes_the_config_and_updates_the_row_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo & \"co\"");
+        // Windows doesn't allow `"` in file names.
+        let name = if cfg!(windows) {
+            "repo & 'co'"
+        } else {
+            "repo & \"co\""
+        };
+        let repo = dir.path().join(name);
         std::fs::create_dir(&repo).unwrap();
         let config = dir.path().join("reposafe").join("config.toml");
         let at_risk = || {
