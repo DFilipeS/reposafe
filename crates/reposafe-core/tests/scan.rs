@@ -230,17 +230,28 @@ fn repos_inside_skip_listed_folders_are_scanned_whether_or_not_ignored() {
     assert_eq!(found.len(), 6, "{found:#?}");
 }
 
-/// A tmpfs mounted at a folder for the life of the value, so a test can put a repo on another
-/// filesystem inside a working tree. Needs `sudo` without a password, as on CI's Linux runners.
+/// A filesystem mounted at a folder for the life of the value, so a test can put a repo on
+/// another filesystem inside a working tree. Needs `sudo` without a password, as on CI's Linux
+/// runners.
 #[cfg(target_os = "linux")]
 struct TmpfsMount(PathBuf);
 
 #[cfg(target_os = "linux")]
 impl TmpfsMount {
     fn new(dir: &Path) -> Option<Self> {
+        Self::mount(&["-t", "tmpfs", "-o", "mode=1777", "tmpfs"], dir)
+    }
+
+    /// Mounts `source` at `dir` too, so `dir` is on `source`'s filesystem.
+    fn bind(source: &Path, dir: &Path) -> Option<Self> {
+        Self::mount(&["--bind", source.to_str().unwrap()], dir)
+    }
+
+    fn mount(args: &[&str], dir: &Path) -> Option<Self> {
         std::fs::create_dir_all(dir).unwrap();
         let mounted = std::process::Command::new("sudo")
-            .args(["-n", "mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs"])
+            .args(["-n", "mount"])
+            .args(args)
             .arg(dir)
             .status()
             .is_ok_and(|s| s.success());
@@ -349,4 +360,35 @@ fn repos_inside_a_worktree_inside_a_bare_repo_are_scanned() {
             (sub, RepoKind::WorkTree, vec![FindingKind::NoRemote]),
         ]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_repo_reached_through_another_filesystem_stays_in_the_parents_untracked_files() {
+    let fx = Fixture::new();
+    let app = fx.repo("app");
+    let Some(_tmpfs) = TmpfsMount::new(&app.join("mnt")) else {
+        eprintln!("skipped: can't mount a tmpfs without a password");
+        return;
+    };
+    // Back on the parent's filesystem, but only through the tmpfs.
+    let back = fx.remotes.join("back");
+    std::fs::create_dir_all(&back).unwrap();
+    let returned = app.join("mnt/returned");
+    let Some(_bind) = TmpfsMount::bind(&back, &returned) else {
+        eprintln!("skipped: can't bind-mount without a password");
+        return;
+    };
+    git(&returned, &["init", "-q"]);
+    git(
+        &returned,
+        &["commit", "-q", "--allow-empty", "-m", "private"],
+    );
+
+    let reports = scan_all(std::slice::from_ref(&fx.scan_root));
+    assert_eq!(
+        summary(&reports),
+        vec![(app, RepoKind::WorkTree, vec![FindingKind::Untracked])]
+    );
+    assert_eq!(reports[0].findings[0].details, vec!["mnt/returned/"]);
 }

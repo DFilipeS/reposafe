@@ -101,7 +101,7 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                     }
                 }
                 let check = CheckOptions {
-                    cross_filesystems: options.walk.cross_filesystems,
+                    walk: options.walk.clone(),
                 };
                 let mut report = check_repo_with(&git, location, &check);
                 if let Some(finding) = problem {

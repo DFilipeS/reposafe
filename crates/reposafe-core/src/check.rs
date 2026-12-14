@@ -7,13 +7,13 @@ use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{Pushed, RefCheck, Refs, unpushed_findings};
-use crate::walk::device_num;
+use crate::walk::{WalkOptions, walk_reaches};
 
 /// How the scan that found a repo walked, which decides what it reports on its own.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
-    /// The walk descends into other filesystems, so it queues nested repos on them too.
-    pub cross_filesystems: bool,
+    /// The walk's options. A nested repo the walk would reach is left to its own report.
+    pub walk: WalkOptions,
 }
 
 /// Runs every check on one repo. Never fails: problems become findings.
@@ -162,10 +162,9 @@ fn run_checks(
                 .lines()
                 .count();
         }
-        let mut repo_device = None;
         status
             .untracked
-            .retain(|p| !is_nested_repo(path, p, options.cross_filesystems, &mut repo_device));
+            .retain(|p| !is_nested_repo(path, p, &options.walk));
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
@@ -670,26 +669,13 @@ fn unreadable(err: &GitError) -> Finding {
 
 /// With `--untracked-files=all`, Git lists a nested repo as its folder with a trailing slash.
 /// The walk reports that repo on its own, so it isn't untracked work of this one, unless the
-/// walk won't reach it because it lies on another filesystem. That costs a stat of each
-/// nested repo, and of this one once.
-fn is_nested_repo(
-    repo: &Path,
-    untracked: &str,
-    cross_filesystems: bool,
-    repo_device: &mut Option<Option<u64>>,
-) -> bool {
+/// walk wouldn't reach it, such as through another filesystem. That costs a few stats per
+/// nested repo.
+fn is_nested_repo(repo: &Path, untracked: &str, walk: &WalkOptions) -> bool {
     let Some(dir) = untracked.strip_suffix('/').map(|d| repo.join(d)) else {
         return false;
     };
-    if !dir.join(".git").exists() {
-        return false;
-    }
-    if cross_filesystems {
-        return true;
-    }
-    let repo_device = *repo_device.get_or_insert_with(|| device_num(repo).ok());
-    // When either device is unknown, keep the folder as untracked work.
-    repo_device.is_some_and(|d| device_num(&dir).is_ok_and(|n| n == d))
+    dir.join(".git").exists() && walk_reaches(&[repo.to_path_buf()], walk, &dir)
 }
 
 #[derive(Debug, Default)]
