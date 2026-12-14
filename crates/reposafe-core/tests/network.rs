@@ -153,3 +153,28 @@ fn calls_to_one_host_respect_the_limit() {
         );
     });
 }
+
+#[test]
+fn the_per_host_limit_covers_every_port_of_a_host() {
+    within(TEST_LIMIT, || {
+        let (a, b) = (Hang::new(), Hang::new());
+        let net = network(Duration::from_millis(1000), 1);
+        let start = Instant::now();
+        let threads: Vec<_> = [&a, &b]
+            .iter()
+            .map(|hang| {
+                let (net, url) = (net.clone(), format!("{}x.git", hang.base));
+                std::thread::spawn(move || net.status(&url).state)
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), RemoteState::Unreachable);
+        }
+        // Both servers are on 127.0.0.1, so their calls ran one after the other.
+        assert!(
+            start.elapsed() >= Duration::from_millis(1900),
+            "{:?}",
+            start.elapsed()
+        );
+    });
+}

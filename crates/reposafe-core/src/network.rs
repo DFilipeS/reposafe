@@ -320,7 +320,7 @@ fn classify(message: &str) -> RemoteState {
     }
 }
 
-/// The host a URL names, for the per-host limit. Local paths share one key.
+/// The host a URL names, without its port, for the per-host limit. Local paths share one key.
 fn host(url: &str) -> String {
     let rest = match url.split_once("://") {
         Some((_, rest)) => rest,
@@ -331,7 +331,12 @@ fn host(url: &str) -> String {
         },
     };
     let authority = rest.split(['/', '\\']).next().unwrap_or(rest);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    // The port doesn't make another host. An IPv6 literal keeps its brackets and colons.
+    let host = match host_port.find(']') {
+        Some(end) if host_port.starts_with('[') => &host_port[..=end],
+        _ => host_port.split(':').next().unwrap_or(host_port),
+    };
     host.to_ascii_lowercase()
 }
 
@@ -398,7 +403,11 @@ mod tests {
     fn hosts_of_urls() {
         for (url, host) in [
             ("https://GitHub.com/me/app.git", "github.com"),
-            ("https://user:pw@example.com:8443/x", "example.com:8443"),
+            ("https://user:pw@example.com:8443/x", "example.com"),
+            ("http://127.0.0.1:9001/a.git", "127.0.0.1"),
+            ("http://[::1]:8080/a.git", "[::1]"),
+            ("ssh://git@[fe80::1%25eth0]:2222/a.git", "[fe80::1%25eth0]"),
+            ("ssh://git@host.example:2222/a.git", "host.example"),
             ("ssh://git@host.example/srv/app.git", "host.example"),
             ("git@github.com:me/app.git", "github.com"),
             ("/srv/app.git", ""),
