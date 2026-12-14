@@ -366,3 +366,51 @@ async fn cancel_ends_the_scans_server_calls(cx: &mut TestAppContext) {
         || hang.open_now() == 0,
     );
 }
+
+#[gpui_kit::test]
+async fn a_new_scan_ends_a_rescans_server_calls(cx: &mut TestAppContext) {
+    let hang = Hang::new();
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "[network]\ntimeout_secs = 120\n").unwrap();
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(config),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    scanned(cx, window, &app).await;
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}app.git", hang.base),
+        ],
+    );
+    let path = first_path(&app, cx);
+    // No waiting on the app's tasks from here: the rescan blocks on the silent server.
+    cx.update_window(window.into(), |_, _, cx| {
+        app.update(cx, |app, cx| app.rescan(path, cx))
+    })
+    .unwrap();
+    until(
+        Duration::from_secs(60),
+        "the rescan's ls-remote never started",
+        || hang.open_now() > 0,
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("offline", cx);
+    })
+    .unwrap();
+    until(
+        Duration::from_secs(10),
+        "the rescan's ls-remote kept running after switching to offline",
+        || hang.open_now() == 0,
+    );
+}

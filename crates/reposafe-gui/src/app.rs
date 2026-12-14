@@ -252,6 +252,19 @@ fn verdict_badge(level: Level, cx: &App) -> Div {
         .child(div().text_color(color).child(level.label()))
 }
 
+/// A running rescan. Dropping it, when it is cleared, replaced or the app closes, cancels its
+/// git calls.
+struct Rescan {
+    cancel: Cancel,
+    _task: Task<()>,
+}
+
+impl Drop for Rescan {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The main view.
 pub struct ReposafeApp {
     table: Entity<TableState<RepoTable>>,
@@ -269,7 +282,7 @@ pub struct ReposafeApp {
     scan_task: Option<Task<()>>,
     /// Stops the running scan's walk, queued server calls and running git.
     scan_cancel: Option<Cancel>,
-    rescans: HashMap<PathBuf, Task<()>>,
+    rescans: HashMap<PathBuf, Rescan>,
     selected: Option<PathBuf>,
     synced: u64,
     _subscriptions: Vec<Subscription>,
@@ -547,20 +560,43 @@ impl ReposafeApp {
         tracing::info!(repo = %path.display(), "rescanning");
         self.update_list(cx, |list| list.start_rescan(&path));
         let key = path.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let report = cx
-                .background_executor()
-                .spawn(async move {
-                    let network = Network::new(git.clone(), network);
-                    check_repo_with(&git, &network, location, &check)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.rescans.remove(&path);
-                this.update_list(cx, |list| list.finish_rescan(report));
-            });
+        // Its own thread, like a scan's, so a slow server never holds up the app's executor.
+        let cancel = Cancel::new();
+        let git = git.with_cancel(cancel.clone());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let network = Network::new(git.clone(), network);
+            let _ = tx.send(check_repo_with(&git, &network, location, &check));
         });
-        self.rescans.insert(key, task);
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let rx = rx.clone();
+                let report = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv_timeout(Duration::from_millis(100)) })
+                    .await;
+                let report = match report {
+                    Ok(report) => report,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        tracing::error!(repo = %path.display(), "rescan thread ended without a report");
+                        return;
+                    }
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.rescans.remove(&path);
+                    this.update_list(cx, |list| list.finish_rescan(report));
+                });
+                return;
+            }
+        });
+        self.rescans.insert(
+            key,
+            Rescan {
+                cancel,
+                _task: task,
+            },
+        );
         cx.notify();
     }
 
