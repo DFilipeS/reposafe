@@ -57,6 +57,12 @@ fn first_path(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> PathBuf {
     app.read_with(cx, |app, cx| app.repos(cx).row(0).unwrap().path.clone())
 }
 
+fn empty_config(fx: &Fixture) -> PathBuf {
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    config
+}
+
 #[gpui_kit::test]
 async fn filters_selects_and_acknowledges_through_the_window(cx: &mut TestAppContext) {
     let fx = Fixture::new();
@@ -201,4 +207,41 @@ async fn a_config_that_did_not_load_blocks_acknowledging(cx: &mut TestAppContext
         assert!(app.errors().iter().any(|e| e.contains("missing.toml")));
         assert!(app.config_file().is_err());
     });
+}
+
+#[gpui_kit::test]
+async fn the_selected_repo_stays_selected_when_the_table_is_sorted(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let dirty = fx.repo("a-dirty");
+    write(&dirty, "notes.txt", "only here\n");
+    fx.repo("b-clean");
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(empty_config(&fx)),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    scanned(cx, window, &app).await;
+    assert_eq!(paths(&app, cx), ["a-dirty", "b-clean"]);
+    step(cx, window, |window, cx| {
+        window.click(("repo-row", 0usize), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click(("icon-sort", 1usize), cx)
+    });
+    assert_eq!(paths(&app, cx), ["b-clean", "a-dirty"], "path, descending");
+    let (row, selected) = app.read_with(cx, |app, cx| {
+        (
+            app.table().read(cx).selected_row(),
+            app.selected().map(|p| p.file_name().unwrap().to_owned()),
+        )
+    });
+    assert_eq!(selected.as_deref(), Some("a-dirty".as_ref()));
+    assert_eq!(
+        row,
+        Some(1),
+        "the table highlights the same repo after sorting"
+    );
 }

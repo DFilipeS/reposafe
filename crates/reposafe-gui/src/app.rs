@@ -294,6 +294,8 @@ impl ReposafeApp {
                     this.update_list(cx, |list| list.set_text_filter(&text));
                 }
             }),
+            // Sorting happens inside the table, so find the selected repo again after it.
+            cx.observe(&table, |this, _, cx| this.sync_selection(cx)),
             cx.subscribe(&table, |this, table, event, cx| {
                 if let TableEvent::SelectRow(row) = event {
                     this.selected = table
