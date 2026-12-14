@@ -1,6 +1,7 @@
 //! Acknowledgements: findings the user has seen and accepts, from `[[acknowledge]]` entries.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, io};
 
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
@@ -76,6 +77,9 @@ fn canonical(path: &Path) -> PathBuf {
 /// Appends `entry` to the `[[acknowledge]]` list in `file`, creating the file if needed and
 /// keeping the user's comments and formatting. Refuses a file that doesn't parse as settings,
 /// and an entry that wouldn't read back as valid.
+///
+/// Holds an OS lock on `<file>.lock` from reading the file until the new one replaces it, so
+/// appends from several threads or processes, such as two app windows, never lose one another.
 pub fn append_acknowledgement(file: &Path, entry: &Acknowledgement) -> Result<(), SettingsError> {
     let write_error = |source| SettingsError::Write {
         file: file.to_path_buf(),
@@ -83,6 +87,18 @@ pub fn append_acknowledgement(file: &Path, entry: &Acknowledgement) -> Result<()
     };
     // A config file kept in a dotfiles repo is often a symlink; write to what it points at.
     let target = canonical(file);
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir).map_err(write_error)?;
+    }
+    let mut lock_name = target.file_name().unwrap_or_default().to_os_string();
+    lock_name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(target.with_file_name(lock_name))
+        .map_err(write_error)?;
+    lock.lock().map_err(write_error)?;
     let source = match fs::read_to_string(&target) {
         Ok(source) => source,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -144,11 +160,13 @@ pub fn append_acknowledgement(file: &Path, entry: &Acknowledgement) -> Result<()
     });
     Settings::parse(&updated, file, home.as_deref())?;
 
-    if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir).map_err(write_error)?;
-    }
+    static TEMP_FILES: AtomicU64 = AtomicU64::new(0);
     let mut temp_name = target.file_name().unwrap_or_default().to_os_string();
-    temp_name.push(".reposafe-tmp");
+    temp_name.push(format!(
+        ".reposafe-tmp-{}-{}",
+        std::process::id(),
+        TEMP_FILES.fetch_add(1, Ordering::Relaxed)
+    ));
     let temp = target.with_file_name(temp_name);
     let result = fs::write(&temp, &updated)
         .and_then(|()| match fs::metadata(&target) {

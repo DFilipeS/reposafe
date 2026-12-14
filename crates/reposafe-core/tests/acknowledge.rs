@@ -287,3 +287,36 @@ fn append_adds_after_trailing_comments_and_a_missing_final_newline() {
         }
     }
 }
+
+#[test]
+fn appends_at_the_same_time_keep_every_entry() {
+    let fx = Fixture::new();
+    let config = fx.remotes.join("config.toml");
+    for round in 0..5 {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let (barrier, config) = (barrier.clone(), config.clone());
+                let path = fx.scan_root.join(format!("repo-{round}-{i}"));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    append_acknowledgement(
+                        &config,
+                        &entry(&path, &[FindingKind::Stash], false, "x"),
+                    )
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+    }
+    let saved = Settings::load(Some(&config)).unwrap();
+    assert_eq!(saved.acknowledge.len(), 40, "appends were lost");
+    let leftovers: Vec<_> = fs::read_dir(&fx.remotes)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().contains("tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
