@@ -39,6 +39,11 @@ struct Cli {
     #[arg(long)]
     cross_filesystems: bool,
 
+    /// Treat ignored files matching this .gitignore-style pattern as rebuildable, on top of the
+    /// built-in list (node_modules, target, dist, *.pyc, ...). Repeat for several patterns
+    #[arg(long, value_name = "PATTERN")]
+    rebuildable: Vec<String>,
+
     /// Repos to check at once [default: one per CPU]
     #[arg(short, long, value_name = "N")]
     jobs: Option<NonZeroUsize>,
@@ -109,7 +114,8 @@ fn run(cli: &Cli) -> Result<u8, String> {
             ..WalkOptions::default()
         },
         workers: cli.jobs.map_or(0, NonZeroUsize::get),
-        ignored_files: IgnoredFilesOptions::default(),
+        ignored_files: IgnoredFilesOptions::default()
+            .extend_rebuildable(cli.rebuildable.iter().cloned()),
     };
     let outcome = collect(reposafe_core::scan(git.clone(), options));
     let code = exit_code(&outcome);

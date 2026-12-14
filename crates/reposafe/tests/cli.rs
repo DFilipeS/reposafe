@@ -298,3 +298,41 @@ fn repo_with_only_ignored_files_exits_0_and_is_listed_for_review() {
     );
     assert_eq!(lines.len(), 3, "{text}");
 }
+
+#[test]
+fn rebuildable_flag_adds_patterns_to_the_built_in_list() {
+    let fx = Fixture::new();
+    let repo = fx.repo("local");
+    write(&repo, ".gitignore", ".env\n*.sqlite\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore"]);
+    git(&repo, &["push", "-q"]);
+    write(&repo, ".env", "SECRET=1\n");
+    write(&repo, "app.sqlite", "x");
+    let root = fx.scan_root.to_str().unwrap();
+
+    let (report, code) = json(&fx.scan_root);
+    assert_eq!(code, 0);
+    assert_eq!(
+        report["repos"][0]["findings"][0]["details"],
+        serde_json::json!([".env", "app.sqlite"])
+    );
+
+    let out = run(&["--json", "--rebuildable", "*.sqlite", root]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["repos"][0]["findings"][0]["details"],
+        serde_json::json!([".env"])
+    );
+
+    let out = run(&[
+        "--json",
+        "--rebuildable",
+        "*.sqlite",
+        "--rebuildable",
+        ".env",
+        root,
+    ]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["repos"][0]["verdict"], "safe");
+}
