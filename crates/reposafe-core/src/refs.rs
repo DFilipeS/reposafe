@@ -142,7 +142,7 @@ impl Pushed {
         }
     }
 
-    /// Online, the branches and tags the servers of the push URLs report now.
+    /// Online, every ref the servers of the push URLs report now, such as `refs/pull/*`.
     ///
     /// Costs no git call when every local tip is itself a server tip. Otherwise one
     /// `cat-file` finds which server tips no local ref points at are on this disk.

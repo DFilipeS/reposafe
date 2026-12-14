@@ -621,3 +621,14 @@ fn a_tag_counts_as_pushed_when_any_server_has_it_at_the_same_object() {
         }
     });
 }
+
+#[test]
+fn commits_a_server_keeps_under_other_refs_count_as_pushed() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        commit(&repo, "review.txt");
+        git(&repo, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+        assert_eq!(check(&repo).findings, vec![]);
+    });
+}

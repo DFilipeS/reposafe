@@ -1,4 +1,4 @@
-//! Asks servers which branches and tags they have, once per URL, with `git ls-remote`.
+//! Asks servers which refs they have, once per URL, with `git ls-remote`.
 //!
 //! Calls run from an empty folder outside every repo, so a repo's own config can't choose the
 //! program Git runs to reach the server (`core.sshCommand`, credential helpers,
@@ -240,7 +240,7 @@ impl Inner {
             .collect();
         let result = self.git.run_with_timeout(
             setup.dir.path(),
-            ["ls-remote", "--heads", "--tags", "--", url],
+            ["ls-remote", "--", url],
             &env,
             self.options.timeout,
         );

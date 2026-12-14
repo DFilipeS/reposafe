@@ -15,7 +15,7 @@ fn network(timeout: Duration, per_host_limit: usize) -> Network {
 }
 
 #[test]
-fn reachable_server_reports_branches_and_tags_with_peeled_commits() {
+fn reachable_server_reports_every_ref_with_peeled_commits() {
     within(TEST_LIMIT, || {
         let fx = Fixture::new();
         let repo = fx.repo("app");
@@ -35,6 +35,7 @@ fn reachable_server_reports_branches_and_tags_with_peeled_commits() {
         assert_eq!(
             refs,
             vec![
+                ("HEAD", head.as_str(), None),
                 ("refs/heads/main", head.as_str(), None),
                 ("refs/tags/v1", tag.as_str(), Some(head.as_str())),
             ]
