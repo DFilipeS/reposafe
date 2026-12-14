@@ -42,7 +42,7 @@ impl Refs {
                 "refs/stash",
             ],
         )?;
-        let (mut refs, unpeeled) = Self::parse(&String::from_utf8_lossy(&out));
+        let (mut refs, unpeeled) = Self::parse(&crate::git::escape_non_utf8(&out));
         if !unpeeled.is_empty() {
             refs.peel(git, repo, &unpeeled)?;
         }

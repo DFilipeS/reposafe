@@ -632,3 +632,38 @@ fn commits_a_server_keeps_under_other_refs_count_as_pushed() {
         assert_eq!(check(&repo).findings, vec![]);
     });
 }
+
+/// Adds a ref whose name isn't UTF-8 straight to `packed-refs`, since file systems such as
+/// APFS and NTFS refuse such loose ref file names.
+fn add_packed_ref(git_dir: &Path, name: &[u8], oid: &str) {
+    let file = git_dir.join("packed-refs");
+    let mut content = b"# pack-refs with: peeled\n".to_vec();
+    content.extend_from_slice(format!("{oid} ").as_bytes());
+    content.extend_from_slice(name);
+    content.push(b'\n');
+    fs::write(file, content).unwrap();
+}
+
+#[test]
+fn tag_names_that_arent_utf8_must_match_the_server_byte_for_byte() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        add_packed_ref(&repo.join(".git"), b"refs/tags/v\xff", &head);
+        add_packed_ref(&fx.remotes.join("app.git"), b"refs/tags/v\xfe", &head);
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedTags, Level::AtRisk)],
+            "{:#?}",
+            report.findings
+        );
+        assert_eq!(
+            finding(&report, FindingKind::UnpushedTags).details,
+            vec!["v\\xff (not on the server)"]
+        );
+        add_packed_ref(&fx.remotes.join("app.git"), b"refs/tags/v\xff", &head);
+        assert_eq!(check(&repo).findings, vec![]);
+    });
+}

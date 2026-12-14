@@ -247,7 +247,7 @@ impl Inner {
         let (state, refs, message) = match result {
             Ok(out) => (
                 RemoteState::Reachable,
-                parse_refs(&String::from_utf8_lossy(&out)),
+                parse_refs(&crate::git::escape_non_utf8(&out)),
                 None,
             ),
             Err(err @ GitError::TimedOut { .. }) => {

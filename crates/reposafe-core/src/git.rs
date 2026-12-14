@@ -58,6 +58,19 @@ impl GitVersion {
     }
 }
 
+/// Git output as text, with each byte that isn't UTF-8 written as `\xNN`. Ref names can't hold
+/// a backslash, so two different ref names never read the same, as they can with `�`.
+pub(crate) fn escape_non_utf8(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            text.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    text
+}
+
 /// A path Git printed, as raw bytes. Git for Windows prints UTF-8.
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
     #[cfg(unix)]
