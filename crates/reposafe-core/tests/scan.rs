@@ -197,3 +197,35 @@ fn worktrees_git_before_2_36_cant_list_safely_are_reported() {
     );
     assert_eq!(reports[0].verdict, reposafe_core::Level::AtRisk);
 }
+
+#[test]
+fn repos_inside_skip_listed_folders_are_scanned_whether_or_not_ignored() {
+    let fx = Fixture::new();
+    let open = fx.repo("open");
+    let ignored = fx.repo("ignored");
+    write(&ignored, ".gitignore", "target/\nnode_modules/\n");
+    git(&ignored, &["add", ".gitignore"]);
+    git(&ignored, &["commit", "-q", "-m", "ignore"]);
+    git(&ignored, &["push", "-q"]);
+    let mut private = Vec::new();
+    for parent in [&open, &ignored] {
+        for rel in ["target/sub", "node_modules/pkg/deep"] {
+            let sub = rel.split('/').fold(parent.clone(), |p, c| p.join(c));
+            std::fs::create_dir_all(&sub).unwrap();
+            git(&sub, &["init", "-q"]);
+            git(&sub, &["commit", "-q", "--allow-empty", "-m", "private"]);
+            private.push(sub);
+        }
+    }
+
+    let reports = scan_all(std::slice::from_ref(&fx.scan_root));
+    let found = summary(&reports);
+    for sub in &private {
+        assert!(
+            found.contains(&(sub.clone(), RepoKind::WorkTree, vec![FindingKind::NoRemote])),
+            "{} missing from {found:#?}",
+            sub.display()
+        );
+    }
+    assert_eq!(found.len(), 6, "{found:#?}");
+}

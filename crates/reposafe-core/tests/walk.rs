@@ -104,15 +104,26 @@ fn finds_submodules_but_not_the_repos_inside_git_modules() {
 }
 
 #[test]
-fn skips_default_skip_list() {
+fn skip_listed_folders_are_searched_only_for_git_entries() {
     let fx = Fixture::new();
     let repo = fx.repo("app");
-    fx.repo("app/node_modules/dep");
-    fx.repo("app/target/debug/build/thing");
-    fx.repo("app/.venv/src/pkg");
+    let dep = fx.repo("app/node_modules/dep");
+    let thing = fx.repo("app/target/debug/build/thing");
+    let pkg = fx.repo("app/.venv/src/pkg");
+    // Something shaped like a bare repo inside an artifact folder isn't tested for.
+    let lookalike = repo.join("target/cache");
+    for dir in ["objects", "refs"] {
+        fs::create_dir_all(lookalike.join(dir)).unwrap();
+    }
+    fs::write(lookalike.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     assert_eq!(
         found(std::slice::from_ref(&fx.scan_root)),
-        vec![(repo, RepoKind::WorkTree)]
+        vec![
+            (repo, RepoKind::WorkTree),
+            (pkg, RepoKind::WorkTree),
+            (dep, RepoKind::WorkTree),
+            (thing, RepoKind::WorkTree),
+        ]
     );
 }
 
@@ -127,12 +138,13 @@ fn repos_named_like_skipped_folders_are_still_scanned() {
         &fx.scan_root,
         &["init", "-q", "--bare", bare.to_str().unwrap()],
     );
-    fx.repo("myproj/target/debug/build/thing");
+    let thing = fx.repo("myproj/target/debug/build/thing");
     assert_eq!(
         found(std::slice::from_ref(&fx.scan_root)),
         vec![
             (bare, RepoKind::Bare),
             (myproj, RepoKind::WorkTree),
+            (thing, RepoKind::WorkTree),
             (node_modules, RepoKind::WorkTree),
             (target, RepoKind::WorkTree),
         ]

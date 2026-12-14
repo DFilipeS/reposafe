@@ -7,7 +7,8 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::model::{RepoKind, RepoLocation, WalkError};
 
-/// Folder names skipped anywhere below a root: rebuildable artifacts that may hold thousands of files.
+/// Folder names below a root that hold rebuildable artifacts. The walk searches them only for
+/// `.git` entries, so a repo inside one is still found, and skips the bare-repo test there.
 pub const DEFAULT_SKIP_NAMES: &[&str] = &[
     "node_modules",
     "target",
@@ -58,13 +59,21 @@ impl Default for WalkOptions {
 }
 
 impl WalkOptions {
-    /// A skip-listed folder that is itself a repo is still scanned.
+    /// System folders aren't walked at all, unless one is itself a repo.
     fn skips(&self, path: &Path) -> bool {
-        let listed = path
-            .file_name()
-            .is_some_and(|name| self.skip_names.iter().any(|s| s == name))
-            || self.skip_paths.iter().any(|skip| same_path(skip, path));
-        listed && !path.join(".git").exists() && !is_bare_repo(path)
+        self.skip_paths.iter().any(|skip| same_path(skip, path))
+            && !path.join(".git").exists()
+            && !is_bare_repo(path)
+    }
+
+    /// Whether a folder between the root and `path` is on the skip list. `depth` counts the
+    /// folders below the root, so the root's own name doesn't count.
+    fn inside_skip_listed(&self, path: &Path, depth: usize) -> bool {
+        path.ancestors()
+            .skip(1)
+            .take(depth.saturating_sub(1))
+            .filter_map(Path::file_name)
+            .any(|name| self.skip_names.iter().any(|s| s == name))
     }
 }
 
@@ -83,8 +92,9 @@ fn is_bare_repo(dir: &Path) -> bool {
 
 /// Walks `roots` in parallel and calls `on_repo` once per repository as soon as it is found.
 ///
-/// Doesn't follow symlinks, skips `.git` internals and the skip lists, and keeps descending into
-/// working trees so nested repos are found too.
+/// Doesn't follow symlinks, skips `.git` internals and system folders, and keeps descending into
+/// working trees so nested repos are found too. Inside skip-listed folders it reads only folder
+/// listings, to find `.git` entries.
 pub fn walk(
     roots: &[PathBuf],
     options: &WalkOptions,
@@ -99,6 +109,7 @@ pub fn walk(
         builder.add(root);
     }
     let filter_options = options.clone();
+    let walk_options = options.clone();
     builder
         .standard_filters(false)
         .follow_links(false)
@@ -123,6 +134,7 @@ pub fn walk(
     builder.build_parallel().run(|| {
         let report = &report;
         let on_error = &on_error;
+        let options = &walk_options;
         Box::new(move |result| {
             let entry = match result {
                 Ok(entry) => entry,
@@ -149,7 +161,10 @@ pub fn walk(
                 }
                 return WalkState::Skip;
             }
-            if file_type.is_dir() && is_bare_repo(path) {
+            if file_type.is_dir()
+                && !options.inside_skip_listed(path, entry.depth())
+                && is_bare_repo(path)
+            {
                 report(path, RepoKind::Bare);
                 return WalkState::Skip;
             }
