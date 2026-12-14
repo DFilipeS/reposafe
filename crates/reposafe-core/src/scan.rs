@@ -91,7 +91,8 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
         let git = git.clone();
         thread::spawn(move || {
             for location in repo_rx {
-                for related in related_repos(&git, &location) {
+                let (related, problem) = related_repos(&git, &location);
+                for related in related {
                     let root = related.path.clone();
                     let outside = !options.roots.iter().any(|r| root.starts_with(r));
                     // Walked before this repo counts as checked, so the queue can't close early.
@@ -99,7 +100,11 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                         walk_into(&queue, std::slice::from_ref(&root), &options.walk);
                     }
                 }
-                let report = check_repo(&git, location);
+                let mut report = check_repo(&git, location);
+                if let Some(finding) = problem {
+                    report.findings.push(finding);
+                    report.update_verdict();
+                }
                 let _ = queue.events.send(ScanEvent::Checked(report));
                 queue.checked_one();
             }

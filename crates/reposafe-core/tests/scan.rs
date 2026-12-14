@@ -128,3 +128,72 @@ fn repos_inside_a_linked_worktree_outside_the_roots_are_scanned() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn worktree_whose_path_has_a_newline_is_scanned() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let worktree = fx.scan_root.parent().unwrap().join("w\nt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    write(&worktree, "README.md", "edit\n");
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (repo, RepoKind::WorkTree, vec![]),
+            (worktree, RepoKind::GitFile, vec![FindingKind::Unstaged]),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_git_before_2_36_cant_list_safely_are_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let worktree = fx.scan_root.parent().unwrap().join("w\nt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let git = Git::detect()
+        .unwrap()
+        .assume_version(reposafe_core::GitVersion(2, 35, 0));
+    let options = ScanOptions {
+        roots: vec![fx.scan_root.clone()],
+        ..ScanOptions::default()
+    };
+    let reports: Vec<RepoReport> = scan(git, options)
+        .into_iter()
+        .filter_map(|event| match event {
+            ScanEvent::Checked(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports.len(), 1);
+    let finding = &reports[0].findings[0];
+    assert_eq!(finding.kind, FindingKind::Unreadable);
+    assert!(
+        finding
+            .message
+            .starts_with("Couldn't list this repo's linked worktrees"),
+        "{}",
+        finding.message
+    );
+    assert_eq!(reports[0].verdict, reposafe_core::Level::AtRisk);
+}

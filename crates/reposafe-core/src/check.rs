@@ -1,7 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config::RepoConfig;
-use crate::git::{Git, GitError};
+use crate::git::{Git, GitError, path_from_bytes};
 use crate::gitdir::GitDirs;
 use crate::index;
 use crate::local_remote;
@@ -20,33 +20,88 @@ pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
 ///
 /// Runs `git worktree list` only for repos that have linked worktrees. A scan checks these too,
 /// so a worktree outside the scanned folders isn't missed, and the main repo reports the
-/// branches and tags they share.
-pub fn related_repos(git: &Git, location: &RepoLocation) -> Vec<RepoLocation> {
+/// branches and tags they share. When the list can't be trusted, the finding says so.
+pub fn related_repos(git: &Git, location: &RepoLocation) -> (Vec<RepoLocation>, Option<Finding>) {
     let Ok(dirs) = GitDirs::resolve(location) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if !dirs.is_linked_worktree() && !dirs.has_linked_worktrees() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let Ok(out) = git.run(&location.path, ["worktree", "list", "--porcelain"]) else {
-        return Vec::new();
+    match list_worktrees(git, location, &dirs) {
+        Ok(related) => (related, None),
+        Err(message) => {
+            tracing::warn!(repo = ?location.path, %message, "couldn't list worktrees");
+            let finding = Finding::new(
+                FindingKind::Unreadable,
+                Level::AtRisk,
+                format!(
+                    "Couldn't list this repo's linked worktrees, so some may not have been checked: {message}"
+                ),
+            )
+            .evidence("git worktree list --porcelain");
+            (Vec::new(), Some(finding))
+        }
+    }
+}
+
+fn list_worktrees(
+    git: &Git,
+    location: &RepoLocation,
+    dirs: &GitDirs,
+) -> Result<Vec<RepoLocation>, String> {
+    let nul = git.version().worktree_list_nul();
+    let args: &[&str] = if nul {
+        &["worktree", "list", "--porcelain", "-z"]
+    } else {
+        // Older Git prints paths unquoted, one field per line, so a path holding a newline
+        // breaks the list. Every listed path must then exist, and the count must match.
+        &["worktree", "list", "--porcelain"]
     };
-    String::from_utf8_lossy(&out)
-        .split("\n\n")
-        .filter_map(|entry| {
-            let mut lines = entry.lines();
-            let path = PathBuf::from(lines.next()?.strip_prefix("worktree ")?);
-            let path = dunce::canonicalize(path).ok()?;
-            let kind = if lines.any(|l| l == "bare") {
-                RepoKind::Bare
-            } else if path.join(".git").is_dir() {
-                RepoKind::WorkTree
-            } else {
-                RepoKind::GitFile
-            };
-            (path != location.path).then_some(RepoLocation { path, kind })
-        })
-        .collect()
+    let out = git.run(&location.path, args).map_err(|e| e.git_message())?;
+    let terminator = if nul { b'\0' } else { b'\n' };
+    let mut entries: Vec<(Vec<u8>, bool, bool)> = Vec::new();
+    for field in out.split(|b| *b == terminator) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            entries.push((path.to_vec(), false, false));
+        } else if let Some((_, bare, prunable)) = entries.last_mut() {
+            *bare |= field == b"bare";
+            *prunable |= field.starts_with(b"prunable");
+        }
+    }
+    if !nul {
+        let linked = std::fs::read_dir(dirs.common_dir.join("worktrees"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        if entries.len() != linked + 1 {
+            return Err(format!(
+                "Git listed {} worktrees but the repo has {}",
+                entries.len(),
+                linked + 1
+            ));
+        }
+    }
+    let mut related = Vec::new();
+    for (raw, bare, prunable) in entries {
+        let listed = path_from_bytes(&raw);
+        let path = match dunce::canonicalize(&listed) {
+            Ok(path) => path,
+            // Git reports a worktree whose folder was deleted as prunable; nothing is left to lose.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && prunable => continue,
+            Err(err) => return Err(format!("{}: {err}", listed.display())),
+        };
+        let kind = if bare {
+            RepoKind::Bare
+        } else if path.join(".git").is_dir() {
+            RepoKind::WorkTree
+        } else {
+            RepoKind::GitFile
+        };
+        if path != location.path {
+            related.push(RepoLocation { path, kind });
+        }
+    }
+    Ok(related)
 }
 
 fn run_checks(

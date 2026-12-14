@@ -45,6 +45,26 @@ impl GitVersion {
     }
 }
 
+impl GitVersion {
+    /// `git worktree list --porcelain -z` exists from Git 2.36 on.
+    pub fn worktree_list_nul(self) -> bool {
+        self >= GitVersion(2, 36, 0)
+    }
+}
+
+/// A path Git printed, as raw bytes. Git for Windows prints UTF-8.
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
 impl fmt::Display for GitVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.0, self.1, self.2)
