@@ -1,0 +1,100 @@
+use std::path::{Path, PathBuf};
+
+use reposafe_core::fixture::{Fixture, git, write};
+use reposafe_core::{FindingKind, Git, RepoKind, RepoReport, ScanEvent, ScanOptions, scan};
+
+fn scan_all(roots: &[PathBuf]) -> Vec<RepoReport> {
+    let options = ScanOptions {
+        roots: roots.to_vec(),
+        ..ScanOptions::default()
+    };
+    let mut reports: Vec<RepoReport> = scan(Git::detect().unwrap(), options)
+        .into_iter()
+        .filter_map(|event| match event {
+            ScanEvent::Checked(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    reports.sort_by(|a, b| a.path.cmp(&b.path));
+    reports
+}
+
+fn summary(reports: &[RepoReport]) -> Vec<(PathBuf, RepoKind, Vec<FindingKind>)> {
+    reports
+        .iter()
+        .map(|r| {
+            let kinds = r.findings.iter().map(|f| f.kind).collect();
+            (r.path.clone(), r.kind, kinds)
+        })
+        .collect()
+}
+
+fn add_worktree(repo: &Path, worktree: &Path, branch: &str) {
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            worktree.to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn linked_worktree_outside_the_roots_is_scanned_once() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let outside = fx.scan_root.parent().unwrap().join("elsewhere/app-feature");
+    add_worktree(&repo, &outside, "feature");
+    write(&outside, "draft.txt", "unsaved idea\n");
+    let inside = fx.scan_root.join("app-fix");
+    add_worktree(&repo, &inside, "fix");
+
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (outside, RepoKind::GitFile, vec![FindingKind::Untracked]),
+            (repo, RepoKind::WorkTree, vec![]),
+            (inside, RepoKind::GitFile, vec![]),
+        ]
+    );
+}
+
+#[test]
+fn main_repo_of_a_linked_worktree_is_scanned_and_reports_branches_once() {
+    let fx = Fixture::new();
+    let main = fx.remotes.join("main-checkout");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    write(&main, "a.txt", "a");
+    git(&main, &["add", "a.txt"]);
+    git(&main, &["commit", "-q", "-m", "a"]);
+    git(
+        &main,
+        &["remote", "add", "origin", "https://example.invalid/m.git"],
+    );
+    let worktree = fx.scan_root.join("wt");
+    add_worktree(&main, &worktree, "feature");
+
+    let reports = scan_all(std::slice::from_ref(&fx.scan_root));
+    assert_eq!(
+        summary(&reports),
+        vec![
+            (
+                main,
+                RepoKind::WorkTree,
+                vec![FindingKind::UnpushedCommits, FindingKind::UnpushedCommits]
+            ),
+            (worktree, RepoKind::GitFile, vec![]),
+        ]
+    );
+    let branches: Vec<&str> = reports[0]
+        .findings
+        .iter()
+        .map(|f| f.details[0].as_str())
+        .collect();
+    assert_eq!(branches, vec!["feature", "main"]);
+}

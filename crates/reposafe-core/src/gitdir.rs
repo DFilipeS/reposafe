@@ -39,6 +39,15 @@ impl GitDirs {
         })
     }
 
+    /// A linked worktree shares branches and tags with its main repo.
+    pub fn is_linked_worktree(&self) -> bool {
+        self.git_dir != self.common_dir
+    }
+
+    pub fn has_linked_worktrees(&self) -> bool {
+        self.common_dir.join("worktrees").is_dir()
+    }
+
     /// Operations Git stopped in the middle of, from the marker files it leaves.
     pub fn operations_in_progress(&self) -> Vec<&'static str> {
         const MARKERS: [(&str, &str); 6] = [

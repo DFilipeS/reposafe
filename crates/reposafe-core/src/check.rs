@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
@@ -14,6 +14,39 @@ pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
         Ok((branch, findings)) => RepoReport::new(location, branch, findings),
         Err(err) => RepoReport::new(location, None, vec![unreadable(&err)]),
     }
+}
+
+/// The other working trees of the same repository: its main working tree and linked worktrees.
+///
+/// Runs `git worktree list` only for repos that have linked worktrees. A scan checks these too,
+/// so a worktree outside the scanned folders isn't missed, and the main repo reports the
+/// branches and tags they share.
+pub fn related_repos(git: &Git, location: &RepoLocation) -> Vec<RepoLocation> {
+    let Ok(dirs) = GitDirs::resolve(location) else {
+        return Vec::new();
+    };
+    if !dirs.is_linked_worktree() && !dirs.has_linked_worktrees() {
+        return Vec::new();
+    }
+    let Ok(out) = git.run(&location.path, ["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out)
+        .split("\n\n")
+        .filter_map(|entry| {
+            let mut lines = entry.lines();
+            let path = PathBuf::from(lines.next()?.strip_prefix("worktree ")?);
+            let path = dunce::canonicalize(path).ok()?;
+            let kind = if lines.any(|l| l == "bare") {
+                RepoKind::Bare
+            } else if path.join(".git").is_dir() {
+                RepoKind::WorkTree
+            } else {
+                RepoKind::GitFile
+            };
+            (path != location.path).then_some(RepoLocation { path, kind })
+        })
+        .collect()
 }
 
 fn run_checks(
@@ -78,7 +111,7 @@ fn run_checks(
         let refs = Refs::read(git, path)?;
         let check = RefCheck {
             detached_head: detached_head.as_deref(),
-            shared_refs: true,
+            shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
         };
         findings.extend(unpushed_findings(git, path, &refs, check)?);
     } else {
