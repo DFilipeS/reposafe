@@ -734,3 +734,31 @@ fn repos_using_git_lfs_are_not_verified() {
         assert_eq!(report.verdict, Level::NotVerified);
     }
 }
+
+#[test]
+fn pushes_rewritten_to_a_folder_on_the_same_disk_are_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("push-rewrite");
+    let backup = fx.remotes.join("push-target.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", backup.to_str().unwrap()],
+    );
+    let url = git(&repo, &["config", "remote.origin.url"])
+        .trim()
+        .to_string();
+    let key = format!("url.{}.pushInsteadOf", backup.to_str().unwrap());
+    git(&repo, &["config", &key, &url]);
+    commit(&repo, "pushed-locally.txt");
+    git(&repo, &["push", "-q", "origin", "main"]);
+    assert!(git(&backup, &["branch", "--list", "main"]).contains("main"));
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::LocalRemote);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(
+        f.message,
+        "Remote origin is a folder on the same disk as this repo"
+    );
+    assert_eq!(f.details, vec![backup.to_str().unwrap().to_string()]);
+}

@@ -9,11 +9,29 @@ pub(crate) struct RepoConfig {
     entries: Vec<(String, String, String)>,
 }
 
+/// A remote's effective URLs, resolved the way Git resolves them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Remote {
     pub name: String,
-    /// Fetch and push URLs, after `url.<base>.insteadOf` rewriting, without duplicates.
-    pub urls: Vec<String>,
+    /// `remote.<name>.url` values after `url.<base>.insteadOf` rewriting.
+    pub fetch_urls: Vec<String>,
+    /// Where `git push` sends commits: `pushurl` values after `insteadOf` rewriting if any are
+    /// set; otherwise the `url` values that `url.<base>.pushInsteadOf` rewrites, if any do;
+    /// otherwise the fetch URLs.
+    pub push_urls: Vec<String>,
+}
+
+impl Remote {
+    /// Fetch and push URLs together, without duplicates.
+    pub fn all_urls(&self) -> Vec<&str> {
+        let mut urls: Vec<&str> = Vec::new();
+        for url in self.fetch_urls.iter().chain(&self.push_urls) {
+            if !urls.contains(&url.as_str()) {
+                urls.push(url);
+            }
+        }
+        urls
+    }
 }
 
 impl RepoConfig {
@@ -42,7 +60,8 @@ impl RepoConfig {
     }
 
     pub fn remotes(&self) -> Vec<Remote> {
-        let mut remotes: Vec<Remote> = Vec::new();
+        // (name, urls, pushurls) in the order Git reads them.
+        let mut raw: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
         for (_, key, value) in &self.entries {
             let Some((name, var)) = key
                 .strip_prefix("remote.")
@@ -53,25 +72,54 @@ impl RepoConfig {
             if var != "url" && var != "pushurl" {
                 continue;
             }
-            let url = self.rewrite_url(value);
-            match remotes.iter_mut().find(|r| r.name == name) {
-                Some(remote) if remote.urls.contains(&url) => {}
-                Some(remote) => remote.urls.push(url),
-                None => remotes.push(Remote {
-                    name: name.to_string(),
-                    urls: vec![url],
-                }),
+            let index = match raw.iter().position(|(n, _, _)| *n == name) {
+                Some(index) => index,
+                None => {
+                    raw.push((name, Vec::new(), Vec::new()));
+                    raw.len() - 1
+                }
+            };
+            let entry = &mut raw[index];
+            if var == "url" {
+                entry.1.push(value);
+            } else {
+                entry.2.push(value);
             }
         }
-        remotes
+        raw.into_iter()
+            .map(|(name, urls, pushurls)| {
+                let fetch_urls = dedup(urls.iter().map(|u| self.rewrite_url(u, ".insteadof")));
+                let push_urls = if !pushurls.is_empty() {
+                    dedup(pushurls.iter().map(|u| self.rewrite_url(u, ".insteadof")))
+                } else {
+                    let aliased: Vec<String> = urls
+                        .iter()
+                        .filter_map(|u| {
+                            let push = self.rewrite_url(u, ".pushinsteadof");
+                            (push != *u).then_some(push)
+                        })
+                        .collect();
+                    if aliased.is_empty() {
+                        fetch_urls.clone()
+                    } else {
+                        dedup(aliased.into_iter())
+                    }
+                };
+                Remote {
+                    name: name.to_string(),
+                    fetch_urls,
+                    push_urls,
+                }
+            })
+            .collect()
     }
 
-    /// Applies the longest matching `url.<base>.insteadOf` prefix, as Git does.
-    fn rewrite_url(&self, url: &str) -> String {
+    /// Applies the longest matching `url.<base><suffix>` prefix, as Git does.
+    fn rewrite_url(&self, url: &str, suffix: &str) -> String {
         self.entries
             .iter()
             .filter_map(|(_, key, prefix)| {
-                let base = key.strip_prefix("url.")?.strip_suffix(".insteadof")?;
+                let base = key.strip_prefix("url.")?.strip_suffix(suffix)?;
                 url.starts_with(prefix.as_str()).then_some((base, prefix))
             })
             .max_by_key(|(_, prefix)| prefix.len())
@@ -116,12 +164,30 @@ impl RepoConfig {
     }
 }
 
+fn dedup(urls: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for url in urls {
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn config(text: &str) -> RepoConfig {
         RepoConfig::parse(text.replace('|', "\0").as_bytes())
+    }
+
+    fn remote(name: &str, fetch: &[&str], push: &[&str]) -> Remote {
+        Remote {
+            name: name.into(),
+            fetch_urls: fetch.iter().map(|u| u.to_string()).collect(),
+            push_urls: push.iter().map(|u| u.to_string()).collect(),
+        }
     }
 
     #[test]
@@ -134,17 +200,43 @@ mod tests {
              local|remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*|\
              local|remote.backup.pushurl\n/mnt/backup/app.git|",
         );
+        let gh = "https://github.com/me/app.git";
         assert_eq!(
             c.remotes(),
             vec![
-                Remote {
-                    name: "Up.Stream".into(),
-                    urls: vec!["https://github.com/me/app.git".into()],
-                },
-                Remote {
-                    name: "backup".into(),
-                    urls: vec!["/mnt/backup/app.git".into()],
-                },
+                remote("Up.Stream", &[gh], &[gh]),
+                remote("backup", &[], &["/mnt/backup/app.git"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_urls_follow_gits_precedence() {
+        let c = config(
+            "global|url./mnt/usb/.pushinsteadof\nhttps://host/|\
+             global|url.https://mirror/.insteadof\nhttps://host/|\
+             local|remote.a.url\nhttps://host/a.git|\
+             local|remote.a.url\nhttps://other/a.git|\
+             local|remote.b.url\nhttps://host/b.git|\
+             local|remote.b.pushurl\nhttps://host/b-push.git|\
+             local|remote.c.url\nhttps://other/c.git|",
+        );
+        assert_eq!(
+            c.remotes(),
+            vec![
+                // Only URLs that pushInsteadOf rewrites are pushed to.
+                remote(
+                    "a",
+                    &["https://mirror/a.git", "https://other/a.git"],
+                    &["/mnt/usb/a.git"]
+                ),
+                // An explicit pushurl wins over pushInsteadOf, and insteadOf applies to it.
+                remote(
+                    "b",
+                    &["https://mirror/b.git"],
+                    &["https://mirror/b-push.git"]
+                ),
+                remote("c", &["https://other/c.git"], &["https://other/c.git"]),
             ]
         );
     }

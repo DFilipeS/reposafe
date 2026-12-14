@@ -9,7 +9,7 @@ use crate::model::{Finding, FindingKind, Level};
 pub(crate) fn findings(repo: &Path, remotes: &[Remote]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for remote in remotes {
-        for url in &remote.urls {
+        for url in remote.all_urls() {
             let Some(target) = local_path(url, repo) else {
                 continue;
             };
@@ -33,7 +33,7 @@ pub(crate) fn findings(repo: &Path, remotes: &[Remote]) -> Vec<Finding> {
             };
             findings.push(
                 Finding::new(FindingKind::LocalRemote, Level::AtRisk, message)
-                    .details(vec![url.clone()])
+                    .details(vec![url.to_string()])
                     .evidence("git remote -v"),
             );
         }
