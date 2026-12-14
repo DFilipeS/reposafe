@@ -341,7 +341,20 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
             }
         }
     }
-    let status = child.wait()?;
+    // Closing its output doesn't end a process, so the wait has the same deadline.
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_tree(&mut child);
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(Duration::from_millis(20));
+    };
     Ok(Some(Output {
         status,
         stdout,
@@ -483,6 +496,23 @@ fn spawn_and_wait(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_timeout_covers_a_process_that_closes_its_output_and_keeps_running() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec >&- 2>&-; sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = spawn_with_timeout(&mut cmd, Duration::from_millis(500)).unwrap();
+        assert!(out.is_none(), "{out:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn parses_version_strings() {
