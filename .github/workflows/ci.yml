@@ -34,7 +34,7 @@ jobs:
           cargo build -q -p reposafe
           $exe = Join-Path 'target' 'debug' 'reposafe'
           foreach ($mode in 'online', 'offline') {
-            $flags = if ($mode -eq 'offline') { @('--offline') } else { @() }
+            $flags = @(if ($mode -eq 'offline') { '--offline' })
             foreach ($run in 'cold', 'warm') {
               $watch = [Diagnostics.Stopwatch]::StartNew()
               $json = & $exe --json @flags (Join-Path $dir 'scan')
