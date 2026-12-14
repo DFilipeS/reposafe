@@ -268,3 +268,33 @@ fn nested_and_worktree_repos_are_reported_separately() {
         ]
     );
 }
+
+#[test]
+fn repo_with_only_ignored_files_exits_0_and_is_listed_for_review() {
+    let fx = Fixture::new();
+    let repo = fx.repo("secrets");
+    write(&repo, ".gitignore", ".env\nnode_modules/\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore"]);
+    git(&repo, &["push", "-q"]);
+    write(&repo, ".env", "SECRET=1\n");
+    write(&repo, "node_modules/a/index.js", "x");
+    fx.repo("clean");
+    let out = run(&[fx.scan_root.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!("{} (main): review", repo.display()));
+    assert!(
+        lines[1].contains("ignoredFiles")
+            && lines[1].contains("1 ignored path that may not be rebuildable")
+            && lines[1].ends_with("$ git status --ignored=matching"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with("Scanned 2 repos")
+            && lines[2].contains("0 at risk, 0 not verified, 1 review, 0 acknowledged, 1 safe"),
+        "{text}"
+    );
+    assert_eq!(lines.len(), 3, "{text}");
+}

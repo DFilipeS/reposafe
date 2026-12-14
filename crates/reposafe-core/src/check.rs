@@ -3,14 +3,24 @@ use std::path::{Path, PathBuf};
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
 use crate::gitdir::GitDirs;
+use crate::ignored::{self, IgnoredFilesOptions};
 use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{RefCheck, Refs, unpushed_findings};
 
-/// Runs every check on one repo. Never fails: problems become findings.
+/// Runs every check on one repo with the default options. Never fails: problems become findings.
 pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
-    match run_checks(git, &location) {
+    check_repo_with(git, location, &IgnoredFilesOptions::default())
+}
+
+/// Like [`check_repo`], with your own list of rebuildable ignored files.
+pub fn check_repo_with(
+    git: &Git,
+    location: RepoLocation,
+    ignored_files: &IgnoredFilesOptions,
+) -> RepoReport {
+    match run_checks(git, &location, ignored_files) {
         Ok((branch, findings)) => RepoReport::new(location, branch, findings),
         Err(err) => RepoReport::new(location, None, vec![unreadable(&err)]),
     }
@@ -52,9 +62,11 @@ pub fn related_repos(git: &Git, location: &RepoLocation) -> Vec<RepoLocation> {
 fn run_checks(
     git: &Git,
     location: &RepoLocation,
+    ignored_files: &IgnoredFilesOptions,
 ) -> Result<(Option<String>, Vec<Finding>), GitError> {
     let path = &location.path;
     let mut findings = Vec::new();
+    let mut ignored_finding = None;
     let mut branch = None;
     let config = RepoConfig::read(git, path)?;
     let no_repo_filters = config.untrusted_filter_overrides();
@@ -70,6 +82,7 @@ fn run_checks(
                 "--branch",
                 "--show-stash",
                 "--untracked-files=all",
+                "--ignored=matching",
                 "-z",
             ]),
         )?;
@@ -83,6 +96,7 @@ fn run_checks(
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
+        ignored_finding = ignored::finding(path, &status.ignored, ignored_files);
         if let Some(dirs) = &dirs {
             findings.extend(hidden_changes(git, path, dirs, &config, &no_repo_filters)?);
         }
@@ -125,6 +139,7 @@ fn run_checks(
         );
     }
 
+    findings.extend(ignored_finding);
     Ok((branch, findings))
 }
 
@@ -247,11 +262,13 @@ struct Status {
     unstaged: Vec<String>,
     conflicted: Vec<String>,
     untracked: Vec<String>,
+    /// Ignored files, with ignored folders collapsed to one path with a trailing slash.
+    ignored: Vec<String>,
     stashes: usize,
 }
 
 impl Status {
-    /// Parses `git status --porcelain=v2 --branch --show-stash -z`.
+    /// Parses `git status --porcelain=v2 --branch --show-stash --ignored=matching -z`.
     fn parse(out: &[u8]) -> Self {
         let mut status = Status::default();
         let mut records = out
@@ -299,6 +316,7 @@ impl Status {
                     }
                 }
                 "?" => status.untracked.push(rest.to_string()),
+                "!" => status.ignored.push(rest.to_string()),
                 _ => {}
             }
         }

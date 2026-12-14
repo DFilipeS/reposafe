@@ -6,6 +6,7 @@ mod config;
 pub mod fixture;
 pub mod git;
 mod gitdir;
+mod ignored;
 mod index;
 mod local_remote;
 pub mod model;
@@ -13,8 +14,9 @@ mod refs;
 pub mod scan;
 pub mod walk;
 
-pub use check::check_repo;
+pub use check::{check_repo, check_repo_with};
 pub use git::{Git, GitError, GitVersion};
+pub use ignored::{DEFAULT_REBUILDABLE, IgnoredFilesOptions};
 pub use model::{
     Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport, ScanEvent, WalkError,
 };

@@ -98,3 +98,23 @@ fn main_repo_of_a_linked_worktree_is_scanned_and_reports_branches_once() {
         .collect();
     assert_eq!(branches, vec!["feature", "main"]);
 }
+
+#[test]
+fn nested_repo_in_an_ignored_folder_is_scanned_on_its_own() {
+    let fx = Fixture::new();
+    let outer = fx.repo("outer");
+    write(&outer, ".gitignore", "vendor/\n");
+    git(&outer, &["add", ".gitignore"]);
+    git(&outer, &["commit", "-q", "-m", "ignore"]);
+    git(&outer, &["push", "-q"]);
+    let inner = fx.repo("outer/vendor/lib");
+    write(&inner, "wip.txt", "unsaved\n");
+
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (outer, RepoKind::WorkTree, vec![]),
+            (inner, RepoKind::WorkTree, vec![FindingKind::Untracked]),
+        ]
+    );
+}

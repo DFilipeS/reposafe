@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use anstyle::{AnsiColor, Style};
 use clap::Parser;
-use reposafe_core::{Git, Level, RepoReport, ScanEvent, ScanOptions, WalkError, WalkOptions};
+use reposafe_core::{
+    Git, IgnoredFilesOptions, Level, RepoReport, ScanEvent, ScanOptions, WalkError, WalkOptions,
+};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -107,6 +109,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
             ..WalkOptions::default()
         },
         workers: cli.jobs.map_or(0, NonZeroUsize::get),
+        ignored_files: IgnoredFilesOptions::default(),
     };
     let outcome = collect(reposafe_core::scan(git.clone(), options));
     let code = exit_code(&outcome);
