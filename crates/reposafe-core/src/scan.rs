@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -32,16 +32,30 @@ enum Job {
 }
 
 /// Repos waiting for a worker. Both the walk and the workers add to it, so it closes once the
-/// walk has finished and every repo it holds has been checked.
+/// walk has finished and every repo it holds has been checked. The walk counts as one pending
+/// job, so the count reaches zero only once, after both.
 struct Queue {
     repos: Mutex<Option<Sender<Job>>>,
     events: Sender<ScanEvent>,
     seen: Mutex<HashSet<PathBuf>>,
     pending: AtomicUsize,
-    walking: AtomicBool,
+    /// Runs inside `checked_one` right after the count drops, to replay a race in tests.
+    #[cfg(test)]
+    after_decrement: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Queue {
+    fn new(repos: Sender<Job>, events: Sender<ScanEvent>) -> Self {
+        Self {
+            repos: Mutex::new(Some(repos)),
+            events,
+            seen: Mutex::default(),
+            pending: AtomicUsize::new(1),
+            #[cfg(test)]
+            after_decrement: Mutex::default(),
+        }
+    }
+
     /// Queues a repo unless it was queued before, such as a worktree inside the scanned folders.
     /// Returns whether it was new.
     fn push(&self, location: RepoLocation) -> bool {
@@ -61,17 +75,21 @@ impl Queue {
     }
 
     fn checked_one(&self) {
-        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 && !self.walking.load(Ordering::SeqCst)
+        let before = self.pending.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(test)]
         {
+            let hook = self.after_decrement.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if before == 1 {
             self.close();
         }
     }
 
     fn walk_finished(&self) {
-        self.walking.store(false, Ordering::SeqCst);
-        if self.pending.load(Ordering::SeqCst) == 0 {
-            self.close();
-        }
+        self.checked_one();
     }
 
     fn close(&self) {
@@ -96,13 +114,7 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     };
     let (repo_tx, repo_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
-    let queue = Arc::new(Queue {
-        repos: Mutex::new(Some(repo_tx)),
-        events: event_tx,
-        seen: Mutex::default(),
-        pending: AtomicUsize::new(0),
-        walking: AtomicBool::new(true),
-    });
+    let queue = Arc::new(Queue::new(repo_tx, event_tx));
 
     let options = Arc::new(options);
     for _ in 0..workers {
@@ -203,5 +215,46 @@ fn wait_for_servers(
                 queue.send(Job::Finish(Box::new(pending), servers));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RepoKind;
+
+    fn location(name: &str) -> RepoLocation {
+        RepoLocation {
+            path: PathBuf::from(name),
+            kind: RepoKind::WorkTree,
+        }
+    }
+
+    #[test]
+    fn a_repo_found_while_another_finishes_keeps_the_queue_open() {
+        let (repo_tx, repo_rx) = unbounded();
+        let (event_tx, _events) = unbounded();
+        let queue = Arc::new(Queue::new(repo_tx, event_tx));
+        queue.push(location("a"));
+        // While A's check finishes, the walk finds B and ends.
+        let walker = Arc::clone(&queue);
+        *queue.after_decrement.lock().unwrap() = Some(Box::new(move || {
+            walker.push(location("b"));
+            walker.walk_finished();
+        }));
+        queue.checked_one();
+        // B's servers answer; its finish goes through the same queue.
+        queue.send(Job::Check(location("b-finish")));
+        let jobs: Vec<_> = repo_rx.try_iter().collect();
+        assert_eq!(
+            jobs.len(),
+            3,
+            "B's finish was dropped: the queue closed early"
+        );
+        queue.checked_one();
+        assert!(
+            queue.repos.lock().unwrap().is_none(),
+            "closes after the last repo"
+        );
     }
 }
