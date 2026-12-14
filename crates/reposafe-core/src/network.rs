@@ -103,17 +103,38 @@ struct Inner {
 struct Setup {
     dir: tempfile::TempDir,
     env: Vec<(String, String)>,
+    /// The `insteadOf` values in the user's config, which apply again to a URL already
+    /// rewritten in the repo; `None` when the config couldn't be read.
+    rewrites: Option<Vec<String>>,
 }
 
 impl Setup {
     fn new(git: &Git) -> std::io::Result<Self> {
         let dir = tempfile::Builder::new().prefix("reposafe-").tempdir()?;
+        // The user's own config, without any repo's: system, global and `GIT_CONFIG_*`.
+        let config = git
+            .run(dir.path(), ["config", "-z", "--list"])
+            .inspect_err(|err| {
+                tracing::warn!(%err, "couldn't read your Git config; checking every URL for rewrites");
+            })
+            .ok();
+        let entries: Vec<(String, String)> = config
+            .as_deref()
+            .unwrap_or_default()
+            .split(|b| *b == 0)
+            .map(String::from_utf8_lossy)
+            .filter_map(|kv| {
+                let (key, value) = kv.split_once('\n')?;
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect();
         let user_ssh = match std::env::var("GIT_SSH_COMMAND") {
             Ok(cmd) if !cmd.is_empty() => Some(cmd),
-            _ => git
-                .run(dir.path(), ["config", "--get", "core.sshCommand"])
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+            _ => entries
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "core.sshcommand")
+                .map(|(_, cmd)| cmd.trim().to_string())
                 .filter(|cmd| !cmd.is_empty()),
         };
         let ssh = batch_ssh_command(
@@ -127,7 +148,21 @@ impl Setup {
             ("SSH_ASKPASS".into(), String::new()),
             ("GIT_SSH_COMMAND".into(), ssh),
         ];
-        Ok(Self { dir, env })
+        let rewrites = config.map(|_| {
+            entries
+                .into_iter()
+                .filter(|(key, _)| key.starts_with("url.") && key.ends_with(".insteadof"))
+                .map(|(_, prefix)| prefix)
+                .collect()
+        });
+        Ok(Self { dir, env, rewrites })
+    }
+
+    /// Whether Git could rewrite `url` here: only a URL that starts with an `insteadOf` value can be.
+    fn may_rewrite(&self, url: &str) -> bool {
+        self.rewrites
+            .as_ref()
+            .is_none_or(|prefixes| prefixes.iter().any(|p| url.starts_with(p.as_str())))
     }
 }
 
@@ -238,6 +273,17 @@ impl Inner {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        if setup.may_rewrite(url)
+            && let Some(message) = self.rewritten(setup, url, &env)
+        {
+            tracing::warn!(url, %message, "can't ask the server git push uses");
+            return RemoteStatus {
+                url: url.to_string(),
+                state: RemoteState::Unreachable,
+                refs: Vec::new(),
+                message: Some(message),
+            };
+        }
         let result = self.git.run_with_timeout(
             setup.dir.path(),
             ["ls-remote", "--", url],
@@ -264,6 +310,31 @@ impl Inner {
             state,
             refs,
             message,
+        }
+    }
+}
+
+impl Inner {
+    /// Why `ls-remote` here wouldn't ask the server at `url`, already rewritten in the repo:
+    /// Git rewrites a URL once, but outside the repo it would rewrite this one again.
+    fn rewritten(&self, setup: &Setup, url: &str, env: &[(&str, &str)]) -> Option<String> {
+        let out = self.git.run_with_timeout(
+            setup.dir.path(),
+            ["ls-remote", "--get-url", "--", url],
+            env,
+            self.options.timeout,
+        );
+        match out {
+            Ok(out) => {
+                let asked = String::from_utf8_lossy(&out).trim().to_string();
+                (asked != url).then(|| {
+                    format!(
+                        "your Git config rewrites {url} again to {asked} outside the repo, so \
+                         reposafe can't ask the server git push uses"
+                    )
+                })
+            }
+            Err(err) => Some(format!("couldn't resolve {url}: {}", err.git_message())),
         }
     }
 }

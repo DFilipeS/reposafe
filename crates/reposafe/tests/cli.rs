@@ -848,3 +848,45 @@ fn acknowledgements_cover_online_findings_and_offline() {
         assert_eq!(report["repos"][0]["verdict"], "acknowledged");
     });
 }
+
+#[test]
+fn a_url_your_config_would_rewrite_again_outside_the_repo_is_at_risk() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let server = reposafe_core::fixture::server();
+        // A decoy server that has the commit git push never sends to the real one.
+        let decoys = fx.remotes.join("decoy");
+        fs::create_dir_all(&decoys).unwrap();
+        let decoy = decoys.join("app.git");
+        git(
+            &fx.remotes,
+            &["init", "-q", "--bare", decoy.to_str().unwrap()],
+        );
+        write(&repo, "mine.txt", "mine");
+        git(&repo, &["add", "mine.txt"]);
+        git(&repo, &["commit", "-q", "-m", "mine"]);
+        git(&repo, &["push", "-q", decoy.to_str().unwrap(), "main"]);
+        git(&repo, &["remote", "set-url", "origin", "alias:app.git"]);
+        // Git rewrites a URL once: in the repo `alias:` points at the real server, but asked
+        // about the real server's URL elsewhere, Git rewrites it again to the decoy.
+        let real = format!("{}/", server.url(&fx.remotes));
+        let config = fx.remotes.join("global.gitconfig");
+        fs::write(
+            &config,
+            format!(
+                "[url \"{real}\"]\n\tinsteadOf = alias:\n[url \"{}/\"]\n\tinsteadOf = {real}\n",
+                server.url(&decoys)
+            ),
+        )
+        .unwrap();
+        let out = reposafe(&[fx.scan_root.to_str().unwrap()])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("rewrites"), "{text}");
+    });
+}
