@@ -44,12 +44,20 @@ pub(crate) fn findings(repo: &Path, remotes: &[Remote]) -> Vec<Finding> {
 /// The folder a remote URL names, or `None` for a network URL.
 fn local_path(url: &str, repo: &Path) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let path = percent_decode(rest);
-        if !path.starts_with('/') {
+        let path = if path.starts_with('/') {
+            path
+        } else if cfg!(windows) {
             // `file://server/share` is a network share on Windows.
-            return cfg!(windows).then(|| PathBuf::from(format!("//{path}")));
-        }
+            let path = path.strip_prefix("localhost").unwrap_or(&path);
+            if !path.starts_with('/') {
+                return Some(PathBuf::from(format!("//{path}")));
+            }
+            path.to_string()
+        } else {
+            // Git on Unix ignores the host, such as `127.0.0.1`, and uses the path after it.
+            path[path.find('/')?..].to_string()
+        };
         let path = match path.as_bytes() {
             [b'/', drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => &path[1..],
             _ => &path,
@@ -141,10 +149,12 @@ mod tests {
                 local_path("file:///mnt/my%20disk/app.git", repo),
                 Some(PathBuf::from("/mnt/my disk/app.git"))
             );
-            assert_eq!(
-                local_path("file://localhost/srv/app.git", repo),
-                Some(PathBuf::from("/srv/app.git"))
-            );
+            for host in ["localhost", "127.0.0.1", "server"] {
+                assert_eq!(
+                    local_path(&format!("file://{host}/srv/app.git"), repo),
+                    Some(PathBuf::from("/srv/app.git"))
+                );
+            }
             assert_eq!(
                 local_path("/srv/app.git", repo),
                 Some(PathBuf::from("/srv/app.git"))

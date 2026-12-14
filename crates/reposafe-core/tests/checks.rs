@@ -762,3 +762,27 @@ fn pushes_rewritten_to_a_folder_on_the_same_disk_are_at_risk() {
     );
     assert_eq!(f.details, vec![backup.to_str().unwrap().to_string()]);
 }
+
+#[cfg(unix)]
+#[test]
+fn file_urls_with_a_host_are_still_folders_on_this_disk() {
+    let fx = Fixture::new();
+    let backup = fx.remotes.join("hosted.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", backup.to_str().unwrap()],
+    );
+    let repo = fx.repo("hosted");
+    let url = format!("file://127.0.0.1{}", backup.to_str().unwrap());
+    git(&repo, &["remote", "set-url", "origin", &url]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    assert!(git(&backup, &["branch", "--list", "main"]).contains("main"));
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::LocalRemote);
+    assert_eq!(
+        f.message,
+        "Remote origin is a folder on the same disk as this repo"
+    );
+    assert_eq!(f.details, vec![url]);
+}
