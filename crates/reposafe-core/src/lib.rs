@@ -1,6 +1,7 @@
 //! Scanner and checks behind reposafe.
 
 pub mod acknowledge;
+mod cancel;
 pub mod check;
 mod config;
 #[cfg(feature = "fixture")]
@@ -18,6 +19,7 @@ pub mod settings;
 pub mod walk;
 
 pub use acknowledge::{Acknowledgement, append_acknowledgement, apply_acknowledgements};
+pub use cancel::Cancel;
 pub use check::{
     CheckOptions, PendingCheck, check_repo, check_repo_and_worktrees, check_repo_with, start_check,
     start_repo_check,

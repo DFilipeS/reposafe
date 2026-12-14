@@ -6,12 +6,13 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
+use crate::cancel::Cancel;
 use crate::check::{CheckOptions, PendingCheck, start_repo_check};
 use crate::git::Git;
 use crate::ignored::IgnoredFilesOptions;
 use crate::model::{RepoLocation, ScanEvent};
 use crate::network::{Network, NetworkOptions, RemoteStatus};
-use crate::walk::{WalkOptions, walk, walk_reaches};
+use crate::walk::{WalkOptions, walk_reaches, walk_until};
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
@@ -34,26 +35,28 @@ enum Job {
 /// Repos waiting for a worker. Both the walk and the workers add to it, so it closes once the
 /// walk has finished and every repo it holds has been checked. The walk counts as one pending
 /// job, so the count reaches zero only once, after both. It also closes, and stops the scan, once
-/// nobody receives its events any more.
+/// nobody receives its events any more, or when the scan's [`Cancel`] fires.
 struct Queue {
     repos: Mutex<Option<Sender<Job>>>,
     events: Sender<ScanEvent>,
     seen: Mutex<HashSet<PathBuf>>,
     pending: AtomicUsize,
     stopped: AtomicBool,
+    cancel: Cancel,
     /// Runs inside `checked_one` right after the count drops, to replay a race in tests.
     #[cfg(test)]
     after_decrement: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Queue {
-    fn new(repos: Sender<Job>, events: Sender<ScanEvent>) -> Self {
+    fn new(repos: Sender<Job>, events: Sender<ScanEvent>, cancel: Cancel) -> Self {
         Self {
             repos: Mutex::new(Some(repos)),
             events,
             seen: Mutex::default(),
             pending: AtomicUsize::new(1),
             stopped: AtomicBool::new(false),
+            cancel,
             #[cfg(test)]
             after_decrement: Mutex::default(),
         }
@@ -86,7 +89,7 @@ impl Queue {
     }
 
     fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::SeqCst) || self.cancel.is_cancelled()
     }
 
     fn send(&self, job: Job) {
@@ -161,7 +164,10 @@ impl ScanTally {
 /// A repo's local checks run at once; its remote checks run when its servers have answered, so
 /// `Checked` for a repo waiting on a slow server comes later while other repos keep going.
 ///
-/// Dropping the receiver cancels the scan: checks that haven't started are skipped.
+/// Dropping the receiver stops the scan: checks that haven't started are skipped. Firing the
+/// [`Cancel`] that `git` carries ([`Git::with_cancel`]) also ends the walk, skips queued server
+/// calls and kills running git calls; the channel then closes without reporting unfinished
+/// repos as checked.
 pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     let network = Network::new(git.clone(), options.network.clone());
     let workers = match options.workers {
@@ -170,7 +176,7 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     };
     let (repo_tx, repo_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
-    let queue = Arc::new(Queue::new(repo_tx, event_tx));
+    let queue = Arc::new(Queue::new(repo_tx, event_tx, git.cancel_signal().clone()));
 
     let options = Arc::new(options);
     for _ in 0..workers {
@@ -213,7 +219,10 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                     Job::Finish(pending, servers) => (*pending, servers),
                 };
                 let report = pending.finish(&git, &servers);
-                queue.emit(ScanEvent::Checked(report));
+                // A cancelled check may have had calls killed; don't report it as checked.
+                if !queue.stopped() {
+                    queue.emit(ScanEvent::Checked(report));
+                }
                 queue.checked_one();
             }
         });
@@ -228,9 +237,10 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
 }
 
 fn walk_into(queue: &Queue, roots: &[PathBuf], options: &WalkOptions) {
-    walk(
+    walk_until(
         roots,
         options,
+        || queue.stopped(),
         |location| {
             queue.push(location);
         },
@@ -290,7 +300,7 @@ mod tests {
     fn a_repo_found_while_another_finishes_keeps_the_queue_open() {
         let (repo_tx, repo_rx) = unbounded();
         let (event_tx, _events) = unbounded();
-        let queue = Arc::new(Queue::new(repo_tx, event_tx));
+        let queue = Arc::new(Queue::new(repo_tx, event_tx, Cancel::default()));
         queue.push(location("a"));
         // While A's check finishes, the walk finds B and ends.
         let walker = Arc::clone(&queue);

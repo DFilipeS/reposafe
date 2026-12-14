@@ -202,3 +202,23 @@ fn unreadable_folder_is_reported() {
     assert_eq!(errors[0].path.as_deref(), Some(missing.as_path()));
     let _ = fs::remove_dir_all(&missing);
 }
+
+#[test]
+fn a_walk_told_to_stop_quits() {
+    let fx = Fixture::new();
+    for i in 0..50 {
+        fs::create_dir_all(fx.scan_root.join(format!("d{i}/a/b/c"))).unwrap();
+    }
+    fx.repo("d49/a/b/c/repo");
+    let visited = std::sync::atomic::AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    reposafe_core::walk::walk_until(
+        std::slice::from_ref(&fx.scan_root),
+        &WalkOptions::default(),
+        || visited.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3,
+        |loc| found.lock().unwrap().push(loc.path),
+        |err| panic!("walk error: {err:?}"),
+    );
+    assert!(found.into_inner().unwrap().is_empty());
+    assert!(visited.into_inner() < 20, "the walk kept going");
+}

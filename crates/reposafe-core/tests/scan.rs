@@ -592,3 +592,47 @@ fn checking_one_repo_returns_its_worktrees() {
     );
     assert_eq!(report.worktrees, [fix]);
 }
+
+#[test]
+fn a_cancelled_scan_ends_its_running_server_calls() {
+    use reposafe_core::fixture::{Hang, within};
+    let hang = Hang::new();
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}app.git", hang.base),
+        ],
+    );
+    let cancel = reposafe_core::Cancel::new();
+    let git_ = Git::detect().unwrap().with_cancel(cancel.clone());
+    let mut options = ScanOptions {
+        roots: vec![fx.scan_root.clone()],
+        ..ScanOptions::default()
+    };
+    options.network.timeout = std::time::Duration::from_secs(120);
+    let events = scan(git_, options);
+    within(std::time::Duration::from_secs(60), move || {
+        while hang.open_now() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        cancel.cancel();
+        let start = std::time::Instant::now();
+        let left: Vec<_> = events.iter().collect();
+        assert!(
+            !left.iter().any(|e| matches!(e, ScanEvent::Checked(_))),
+            "a cancelled check was reported as checked"
+        );
+        while hang.open_now() > 0 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "ls-remote kept running after the cancel"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}

@@ -239,7 +239,18 @@ impl Inner {
                     }
                 }
             };
-            let status = Arc::new(self.ls_remote(&url));
+            let status = Arc::new(if self.git.cancel_signal().is_cancelled() {
+                tracing::debug!(url, "skipping ls-remote: cancelled");
+                RemoteStatus {
+                    url: url.clone(),
+                    state: RemoteState::Unreachable,
+                    refs: Vec::new(),
+                    message: Some("cancelled".into()),
+                    shallow: false,
+                }
+            } else {
+                self.ls_remote(&url)
+            });
             let waiters = {
                 let mut state = self.state.lock().unwrap();
                 match state.urls.insert(url, Entry::Done(Arc::clone(&status))) {

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::cancel::Cancel;
+
 pub const MIN_VERSION: GitVersion = GitVersion(2, 30, 0);
 
 /// Environment variables that would point Git at another repository than the one we ask about.
@@ -102,6 +104,8 @@ pub enum GitError {
     },
     #[error("`git {args}` timed out after {}s", after.as_secs_f64())]
     TimedOut { args: String, after: Duration },
+    #[error("`git {args}` was cancelled")]
+    Cancelled { args: String },
     #[error("couldn't read the Git version from {0:?}")]
     UnknownVersion(String),
     #[error("Git {0} is too old; reposafe needs Git {MIN_VERSION} or newer")]
@@ -125,6 +129,8 @@ pub struct Git {
     calls: Arc<AtomicU64>,
     /// Sets `GIT_NO_LAZY_FETCH` on every call. Only fixtures turn it off.
     no_lazy_fetch: bool,
+    /// Kills running calls and refuses new ones once fired.
+    cancel: Cancel,
 }
 
 impl Git {
@@ -134,6 +140,7 @@ impl Git {
             version: GitVersion(0, 0, 0),
             calls: Arc::default(),
             no_lazy_fetch: true,
+            cancel: Cancel::default(),
         };
         let out = git.exec(None, ["version"], Call::default())?;
         let text = String::from_utf8_lossy(&out).trim().to_string();
@@ -157,6 +164,19 @@ impl Git {
     pub fn without_no_lazy_fetch(mut self) -> Self {
         self.no_lazy_fetch = false;
         self
+    }
+
+    /// This Git, sharing the call count, with its calls stopped when `cancel` fires: running
+    /// ones are killed and new ones fail with [`GitError::Cancelled`].
+    pub fn with_cancel(&self, cancel: Cancel) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
+    }
+
+    pub fn cancel_signal(&self) -> &Cancel {
+        &self.cancel
     }
 
     pub fn version(&self) -> GitVersion {
@@ -269,19 +289,31 @@ impl Git {
             .map(|a| a.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ");
+        if self.cancel.is_cancelled() {
+            return Err(GitError::Cancelled { args: shown });
+        }
         self.calls.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(repo = ?repo, args = %shown, "git");
-        let output = match call.timeout {
-            Some(timeout) => spawn_with_timeout(&mut cmd, timeout),
-            None => spawn_and_wait(&mut cmd, call.input).map(Some),
+        let watched = call.timeout.is_some() || (self.cancel.can_fire() && call.input.is_none());
+        let waited = if watched {
+            spawn_watched(&mut cmd, call.timeout, &self.cancel)
+        } else {
+            spawn_and_wait(&mut cmd, call.input).map(Waited::Done)
         }
         .inspect_err(|err| {
             tracing::error!(repo = ?repo, args = %shown, %err, "couldn't run git");
         })?;
-        let Some(output) = output else {
-            let after = call.timeout.unwrap_or_default();
-            tracing::warn!(repo = ?repo, args = %shown, ?after, "git call timed out");
-            return Err(GitError::TimedOut { args: shown, after });
+        let output = match waited {
+            Waited::Done(output) => output,
+            Waited::TimedOut => {
+                let after = call.timeout.unwrap_or_default();
+                tracing::warn!(repo = ?repo, args = %shown, ?after, "git call timed out");
+                return Err(GitError::TimedOut { args: shown, after });
+            }
+            Waited::Cancelled => {
+                tracing::debug!(repo = ?repo, args = %shown, "git call cancelled");
+                return Err(GitError::Cancelled { args: shown });
+            }
         };
         if output.status.success() {
             return Ok(output.stdout);
@@ -303,13 +335,32 @@ struct Call<'a> {
     timeout: Option<Duration>,
 }
 
+enum Waited {
+    Done(Output),
+    TimedOut,
+    Cancelled,
+}
+
 /// Runs `cmd` and returns its output, or `None` after killing it when `timeout` passes first.
+#[cfg(test)]
+fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    spawn_watched(cmd, Some(timeout), &Cancel::default()).map(|w| match w {
+        Waited::Done(output) => Some(output),
+        _ => None,
+    })
+}
+
+/// Runs `cmd` and returns its output, killing it when `timeout` passes or `cancel` fires first.
 ///
 /// Waits for stdout and stderr to close rather than for the process, because only reader
 /// threads can wait with a deadline. The kill reaches every process the call started, such as
 /// `git-remote-https` or `ssh`: on Unix the call's process group, on Windows its job object.
 /// Otherwise a helper waiting on a silent server would live on and keep the pipes open.
-fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+fn spawn_watched(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    cancel: &Cancel,
+) -> std::io::Result<Waited> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     #[cfg(windows)]
@@ -317,12 +368,31 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
         cmd,
         windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
     );
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("a timeout of {timeout:?} is too long for this system's clock"),
-        )
-    })?;
+    let deadline = match timeout {
+        Some(timeout) => Some(Instant::now().checked_add(timeout).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a timeout of {timeout:?} is too long for this system's clock"),
+            )
+        })?),
+        None => None,
+    };
+    // How often a cancel is noticed.
+    const TICK: Duration = Duration::from_millis(50);
+    // Why the call must stop now, if it must.
+    let stop = || {
+        if cancel.is_cancelled() {
+            Some(Waited::Cancelled)
+        } else if deadline.is_some_and(|d| Instant::now() >= d) {
+            Some(Waited::TimedOut)
+        } else {
+            None
+        }
+    };
+    let next_wake = || {
+        let tick = Instant::now() + TICK;
+        deadline.map_or(tick, |d| d.min(tick))
+    };
     let mut child = cmd.spawn()?;
     // Dropped on return, which ends anything the call left running.
     #[cfg(windows)]
@@ -345,13 +415,16 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
     read(child.stdout.take().map(|p| Box::new(p) as _), true);
     read(child.stderr.take().map(|p| Box::new(p) as _), false);
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    for _ in 0..2 {
-        match rx.recv_deadline(deadline) {
-            Ok((true, out)) => stdout = out?,
-            Ok((false, out)) => stderr = out?,
+    let mut open = 2;
+    while open > 0 {
+        match rx.recv_deadline(next_wake()) {
+            Ok((true, out)) => (stdout, open) = (out?, open - 1),
+            Ok((false, out)) => (stderr, open) = (out?, open - 1),
             Err(_) => {
-                kill_tree(&mut child);
-                return Ok(None);
+                if let Some(why) = stop() {
+                    kill_tree(&mut child);
+                    return Ok(why);
+                }
             }
         }
     }
@@ -361,15 +434,14 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        if let Some(why) = stop() {
             kill_tree(&mut child);
-            return Ok(None);
+            return Ok(why);
         }
-        std::thread::sleep(pause.min(deadline - now));
+        std::thread::sleep(pause.min(next_wake().saturating_duration_since(Instant::now())));
         pause = (pause * 2).min(Duration::from_millis(20));
     };
-    Ok(Some(Output {
+    Ok(Waited::Done(Output {
         status,
         stdout,
         stderr,

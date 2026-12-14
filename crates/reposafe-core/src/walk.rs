@@ -101,6 +101,17 @@ pub fn walk(
     on_repo: impl Fn(RepoLocation) + Sync,
     on_error: impl Fn(WalkError) + Sync,
 ) {
+    walk_until(roots, options, || false, on_repo, on_error);
+}
+
+/// [`walk`] that ends early, on every walker thread, once `stop` returns true.
+pub fn walk_until(
+    roots: &[PathBuf],
+    options: &WalkOptions,
+    stop: impl Fn() -> bool + Sync,
+    on_repo: impl Fn(RepoLocation) + Sync,
+    on_error: impl Fn(WalkError) + Sync,
+) {
     let Some((first, rest)) = roots.split_first() else {
         return;
     };
@@ -135,7 +146,11 @@ pub fn walk(
         let report = &report;
         let on_error = &on_error;
         let options = &walk_options;
+        let stop = &stop;
         Box::new(move |result| {
+            if stop() {
+                return WalkState::Quit;
+            }
             let entry = match result {
                 Ok(entry) => entry,
                 Err(err) => {
