@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -33,12 +33,14 @@ enum Job {
 
 /// Repos waiting for a worker. Both the walk and the workers add to it, so it closes once the
 /// walk has finished and every repo it holds has been checked. The walk counts as one pending
-/// job, so the count reaches zero only once, after both.
+/// job, so the count reaches zero only once, after both. It also closes, and stops the scan, once
+/// nobody receives its events any more.
 struct Queue {
     repos: Mutex<Option<Sender<Job>>>,
     events: Sender<ScanEvent>,
     seen: Mutex<HashSet<PathBuf>>,
     pending: AtomicUsize,
+    stopped: AtomicBool,
     /// Runs inside `checked_one` right after the count drops, to replay a race in tests.
     #[cfg(test)]
     after_decrement: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -51,6 +53,7 @@ impl Queue {
             events,
             seen: Mutex::default(),
             pending: AtomicUsize::new(1),
+            stopped: AtomicBool::new(false),
             #[cfg(test)]
             after_decrement: Mutex::default(),
         }
@@ -62,10 +65,28 @@ impl Queue {
         if !self.seen.lock().unwrap().insert(location.path.clone()) {
             return false;
         }
+        if !self.emit(ScanEvent::Found(location.clone())) {
+            return false;
+        }
         self.pending.fetch_add(1, Ordering::SeqCst);
-        let _ = self.events.send(ScanEvent::Found(location.clone()));
         self.send(Job::Check(location));
         true
+    }
+
+    /// Sends an event, and stops the scan when its receiver is gone. Returns whether it was sent.
+    fn emit(&self, event: ScanEvent) -> bool {
+        if self.events.send(event).is_ok() {
+            return true;
+        }
+        if !self.stopped.swap(true, Ordering::SeqCst) {
+            tracing::debug!("scan events dropped, stopping the scan");
+        }
+        self.close();
+        false
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     fn send(&self, job: Job) {
@@ -139,6 +160,8 @@ impl ScanTally {
 ///
 /// A repo's local checks run at once; its remote checks run when its servers have answered, so
 /// `Checked` for a repo waiting on a slow server comes later while other repos keep going.
+///
+/// Dropping the receiver cancels the scan: checks that haven't started are skipped.
 pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     let network = Network::new(git.clone(), options.network.clone());
     let workers = match options.workers {
@@ -158,6 +181,10 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
         let network = network.clone();
         thread::spawn(move || {
             for job in repo_rx {
+                if queue.stopped() {
+                    queue.checked_one();
+                    continue;
+                }
                 let (pending, servers) = match job {
                     Job::Check(location) => {
                         let (related, problem) = related_repos(&git, &location);
@@ -190,7 +217,7 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                     Job::Finish(pending, servers) => (*pending, servers),
                 };
                 let report = pending.finish(&git, &servers);
-                let _ = queue.events.send(ScanEvent::Checked(report));
+                queue.emit(ScanEvent::Checked(report));
                 queue.checked_one();
             }
         });
@@ -212,7 +239,7 @@ fn walk_into(queue: &Queue, roots: &[PathBuf], options: &WalkOptions) {
             queue.push(location);
         },
         |error| {
-            let _ = queue.events.send(ScanEvent::WalkError(error));
+            queue.emit(ScanEvent::WalkError(error));
         },
     );
 }

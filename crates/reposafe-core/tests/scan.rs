@@ -495,3 +495,45 @@ fn nested_repo_in_an_ignored_folder_is_scanned_on_its_own() {
         ]
     );
 }
+
+#[test]
+fn dropping_the_events_stops_the_scan() {
+    let fx = Fixture::new();
+    for i in 0..30 {
+        fx.local_repo(&format!("r{i:02}"));
+    }
+    let git = Git::detect().unwrap();
+    let full = {
+        let git = git.clone();
+        let before = git.calls();
+        let options = ScanOptions {
+            roots: vec![fx.scan_root.clone()],
+            workers: 1,
+            ..ScanOptions::default()
+        };
+        let checked = scan(git.clone(), options)
+            .into_iter()
+            .filter(|e| matches!(e, ScanEvent::Checked(_)))
+            .count();
+        assert_eq!(checked, 30);
+        git.calls() - before
+    };
+
+    let before = git.calls();
+    let options = ScanOptions {
+        roots: vec![fx.scan_root.clone()],
+        workers: 1,
+        ..ScanOptions::default()
+    };
+    let events = scan(git.clone(), options);
+    assert!(matches!(events.recv(), Ok(ScanEvent::Found(_))));
+    drop(events);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let after_cancel = git.calls() - before;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(git.calls() - before, after_cancel, "the scan kept going");
+    assert!(
+        after_cancel * 4 < full,
+        "a cancelled scan made {after_cancel} git calls, a full one {full}"
+    );
+}
