@@ -6,6 +6,7 @@ mod config;
 pub mod fixture;
 pub mod git;
 mod gitdir;
+mod index;
 pub mod model;
 mod refs;
 pub mod scan;

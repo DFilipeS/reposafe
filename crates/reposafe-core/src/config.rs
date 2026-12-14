@@ -33,6 +33,14 @@ impl RepoConfig {
         Self { entries }
     }
 
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, k, _)| k == key)
+            .map(|(_, _, v)| v.as_str())
+    }
+
     pub fn remotes(&self) -> Vec<Remote> {
         let mut remotes: Vec<Remote> = Vec::new();
         for (_, key, value) in &self.entries {
@@ -97,6 +105,14 @@ impl RepoConfig {
             })
             .flatten()
             .collect()
+    }
+
+    /// Bytes in an object ID: 20 for SHA-1 repos, 32 for SHA-256.
+    pub fn hash_len(&self) -> usize {
+        match self.get("extensions.objectformat") {
+            Some(format) if format.eq_ignore_ascii_case("sha256") => 32,
+            _ => 20,
+        }
     }
 }
 

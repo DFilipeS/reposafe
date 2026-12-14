@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
 use crate::gitdir::GitDirs;
+use crate::index;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{RefCheck, Refs, unpushed_findings};
 
@@ -24,6 +25,7 @@ fn run_checks(
     let config = RepoConfig::read(git, path)?;
     let no_repo_filters = config.untrusted_filter_overrides();
 
+    let dirs = GitDirs::resolve(location).ok();
     let detached_head;
     if location.kind != RepoKind::Bare {
         let out = git.run(
@@ -47,11 +49,13 @@ fn run_checks(
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
+        if let Some(dirs) = &dirs {
+            findings.extend(hidden_changes(git, path, dirs, &config, &no_repo_filters)?);
+        }
     } else {
         detached_head = bare_detached_head(path);
     }
 
-    let dirs = GitDirs::resolve(location).ok();
     if let Some(dirs) = &dirs {
         findings.extend(operation_findings(dirs));
     }
@@ -75,6 +79,78 @@ fn run_checks(
     }
 
     Ok((branch, findings))
+}
+
+/// Files marked skip-worktree or assume-unchanged whose content differs from the index.
+///
+/// Git hides these edits from `status`. Staged differences from HEAD still show there, so
+/// comparing with the index is enough. Costs no git call unless the index has such marks.
+fn hidden_changes(
+    git: &Git,
+    path: &Path,
+    dirs: &GitDirs,
+    config: &RepoConfig,
+    no_repo_filters: &[String],
+) -> Result<Option<Finding>, GitError> {
+    if !index::may_hide_changes(&dirs.git_dir.join("index"), config.hash_len()) {
+        return Ok(None);
+    }
+    let out = git.run(path, ["ls-files", "-v", "-s", "-z"])?;
+    let out = String::from_utf8_lossy(&out);
+    // `<tag> <mode> <object> <stage>\t<path>`, where `S` or a lowercase tag marks a hidden file.
+    let flagged: Vec<(&str, &str)> = out
+        .split('\0')
+        .filter_map(|record| {
+            let (meta, file) = record.split_once('\t')?;
+            let mut fields = meta.split(' ');
+            let tag = fields.next()?;
+            let (_, oid, stage) = (fields.next()?, fields.next()?, fields.next()?);
+            let hidden = tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase());
+            // Sparse checkouts leave skip-worktree files off the disk; nothing was edited.
+            let on_disk = path
+                .join(file)
+                .symlink_metadata()
+                .is_ok_and(|m| !m.is_dir());
+            (hidden && stage == "0" && !file.contains('\n') && on_disk).then_some((file, oid))
+        })
+        .collect();
+    if flagged.is_empty() {
+        return Ok(None);
+    }
+    let input: String = flagged
+        .iter()
+        .map(|(file, _)| format!("{file}\n"))
+        .collect();
+    let out = git.run_with_input(
+        path,
+        no_repo_filters
+            .iter()
+            .map(String::as_str)
+            .chain(["hash-object", "--stdin-paths"]),
+        input.as_bytes(),
+    )?;
+    let mut changed: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .zip(&flagged)
+        .filter(|(hash, (_, oid))| hash != oid)
+        .map(|(_, (file, _))| file.to_string())
+        .collect();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    changed.sort();
+    let message = format!(
+        "{} with changes Git is told to ignore (skip-worktree or assume-unchanged)",
+        match changed.len() {
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        }
+    );
+    Ok(Some(
+        Finding::new(FindingKind::HiddenChanges, Level::AtRisk, message)
+            .details(changed)
+            .evidence("git ls-files -v"),
+    ))
 }
 
 fn operation_findings(dirs: &GitDirs) -> Option<Finding> {

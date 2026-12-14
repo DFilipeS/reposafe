@@ -227,19 +227,27 @@ fn findings_of(report: &reposafe_core::RepoReport, kind: FindingKind) -> Vec<&Fi
 fn pushed_clean_repo_needs_three_git_calls() {
     let fx = Fixture::new();
     let repo = fx.repo("calls");
+    for file in ["a.txt", "dir/a much longer file name.txt", "dir/b.txt", "z"] {
+        write(&repo, file, file);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
     git(&repo, &["tag", "v1"]);
-    git(&repo, &["push", "-q", "origin", "v1"]);
-    let git = Git::detect().unwrap();
-    let before = git.calls();
-    let report = check_repo(
-        &git,
-        RepoLocation {
-            path: repo,
-            kind: RepoKind::WorkTree,
-        },
-    );
-    assert_eq!(report.findings, vec![]);
-    assert_eq!(git.calls() - before, 3);
+    git(&repo, &["push", "-q", "origin", "main", "v1"]);
+    for version in ["2", "3", "4"] {
+        git(&repo, &["update-index", "--index-version", version]);
+        let git = Git::detect().unwrap();
+        let before = git.calls();
+        let report = check_repo(
+            &git,
+            RepoLocation {
+                path: repo.clone(),
+                kind: RepoKind::WorkTree,
+            },
+        );
+        assert_eq!(report.findings, vec![]);
+        assert_eq!(git.calls() - before, 3, "index version {version}");
+    }
 }
 
 #[test]
@@ -544,4 +552,65 @@ fn operations_are_found_in_linked_worktrees_and_submodules() {
         operation(&check(&sub, RepoKind::GitFile)),
         "Bisect in progress"
     );
+}
+
+#[test]
+fn edits_hidden_by_skip_worktree_or_assume_unchanged_are_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("hidden");
+    for file in ["skip.txt", "assume.txt", "same.txt", "sub dir/skip too.txt"] {
+        write(&repo, file, "original\n");
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    git(&repo, &["push", "-q"]);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--skip-worktree",
+            "skip.txt",
+            "same.txt",
+            "sub dir/skip too.txt",
+        ],
+    );
+    git(&repo, &["update-index", "--assume-unchanged", "assume.txt"]);
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+
+    write(&repo, "skip.txt", "local secret config\n");
+    write(&repo, "assume.txt", "edited\n");
+    write(&repo, "sub dir/skip too.txt", "edited\n");
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::HiddenChanges);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(
+        f.message,
+        "3 files with changes Git is told to ignore (skip-worktree or assume-unchanged)"
+    );
+    assert_eq!(
+        f.details,
+        vec!["assume.txt", "skip.txt", "sub dir/skip too.txt"]
+    );
+    assert_eq!(f.evidence.as_deref(), Some("git ls-files -v"));
+    assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
+
+    for layout in [&["--index-version", "4"][..], &["--split-index"]] {
+        git(&repo, &[&["update-index"], layout].concat());
+        let again = check(&repo, RepoKind::WorkTree);
+        assert_eq!(again.findings, report.findings, "{layout:?}");
+    }
+}
+
+#[test]
+fn sparse_checkout_files_missing_from_disk_are_not_hidden_changes() {
+    let fx = Fixture::new();
+    let repo = fx.repo("sparse");
+    write(&repo, "keep/a.txt", "a\n");
+    write(&repo, "away/b.txt", "b\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "dirs"]);
+    git(&repo, &["push", "-q"]);
+    git(&repo, &["sparse-checkout", "set", "keep"]);
+    assert!(!repo.join("away/b.txt").exists());
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
 }
