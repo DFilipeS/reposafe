@@ -1002,3 +1002,27 @@ fn hidden_edits_to_files_with_unusual_names_are_found() {
     assert!(f.details.contains(&long[299]), "{:#?}", f.details);
     assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
 }
+
+#[cfg(unix)]
+#[test]
+fn git_dir_whose_name_ends_in_a_space_is_found() {
+    let fx = Fixture::new();
+    let repo = fx.scan_root.join("separate");
+    fs::create_dir_all(&repo).unwrap();
+    let data = fx.remotes.join("data ");
+    let flag = format!("--separate-git-dir={}", data.to_str().unwrap());
+    git(&repo, &["init", "-q", &flag]);
+    write(&repo, "x", "original\n");
+    git(&repo, &["add", "x"]);
+    git(&repo, &["commit", "-q", "-m", "x"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://example.invalid/repo"],
+    );
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&repo, &["update-index", "--assume-unchanged", "x"]);
+    write(&repo, "x", "edited\n");
+
+    let report = check(&repo, RepoKind::GitFile);
+    assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
+}

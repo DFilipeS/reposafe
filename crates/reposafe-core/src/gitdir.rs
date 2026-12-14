@@ -2,7 +2,18 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::git::path_from_bytes;
 use crate::model::{RepoKind, RepoLocation};
+
+/// The path in a `.git` file, read as Git reads it: after `gitdir: `, up to the line ending.
+/// Spaces are part of the path.
+fn gitfile_target(text: &[u8]) -> Option<&[u8]> {
+    let mut end = text.len();
+    while end > 0 && matches!(text[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    text[..end].strip_prefix(b"gitdir: ")
+}
 
 /// Where a repo keeps its Git data, read from disk without running git.
 #[derive(Debug)]
@@ -21,14 +32,18 @@ impl GitDirs {
             RepoKind::WorkTree => path.join(".git"),
             // A linked worktree or a submodule: `.git` is a file saying `gitdir: <path>`.
             RepoKind::GitFile => {
-                let text = fs::read_to_string(path.join(".git"))?;
-                let target = text
-                    .trim_end()
-                    .strip_prefix("gitdir:")
-                    .ok_or_else(|| io::Error::other("`.git` file has no `gitdir:` line"))?;
-                path.join(target.trim())
+                let text = fs::read(path.join(".git"))?;
+                let target = gitfile_target(&text)
+                    .ok_or_else(|| io::Error::other("`.git` file has no `gitdir: ` line"))?;
+                path.join(path_from_bytes(target))
             }
         };
+        if !git_dir.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a folder",
+                git_dir.display()
+            )));
+        }
         let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
             Ok(rel) => git_dir.join(rel.trim_end()),
             Err(_) => git_dir.clone(),
@@ -74,5 +89,20 @@ impl GitDirs {
                 fs::read_to_string(w.join(".gitattributes"))
                     .is_ok_and(|text| text.contains("filter=lfs"))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitfile_target_keeps_spaces_and_drops_the_line_ending() {
+        assert_eq!(
+            gitfile_target(b"gitdir: ../data \n"),
+            Some(&b"../data "[..])
+        );
+        assert_eq!(gitfile_target(b"gitdir: C:/x\r\n"), Some(&b"C:/x"[..]));
+        assert_eq!(gitfile_target(b"gitdir:/x\n"), None);
     }
 }

@@ -114,7 +114,21 @@ fn run_checks(
     let config = RepoConfig::read(git, path)?;
     let no_repo_filters = config.untrusted_filter_overrides();
 
-    let dirs = GitDirs::resolve(location).ok();
+    let dirs = GitDirs::resolve(location)
+        .inspect_err(|err| {
+            tracing::warn!(repo = ?path, %err, "couldn't find git folder");
+            findings.push(
+                Finding::new(
+                    FindingKind::Unreadable,
+                    Level::AtRisk,
+                    format!(
+                        "Couldn't find this repo's git folder, so some checks didn't run: {err}"
+                    ),
+                )
+                .evidence("git rev-parse --git-dir"),
+            );
+        })
+        .ok();
     let detached_head;
     if location.kind != RepoKind::Bare {
         let out = git.run(
