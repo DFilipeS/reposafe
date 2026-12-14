@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 
@@ -18,18 +19,20 @@ fn run_checks(
     let path = &location.path;
     let mut findings = Vec::new();
     let mut branch = None;
+    let config = RepoConfig::read(git, path)?;
+    let no_repo_filters = config.untrusted_filter_overrides();
 
     if location.kind != RepoKind::Bare {
         let out = git.run(
             path,
-            [
+            no_repo_filters.iter().map(String::as_str).chain([
                 "status",
                 "--porcelain=v2",
                 "--branch",
                 "--show-stash",
                 "--untracked-files=all",
                 "-z",
-            ],
+            ]),
         )?;
         let mut status = Status::parse(&out);
         if !git.version().status_shows_stash() {
@@ -42,11 +45,7 @@ fn run_checks(
         findings.extend(status.findings());
     }
 
-    if git
-        .run(path, ["remote"])?
-        .iter()
-        .all(u8::is_ascii_whitespace)
-    {
+    if config.remotes().is_empty() {
         findings.push(
             Finding::new(
                 FindingKind::NoRemote,

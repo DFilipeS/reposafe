@@ -213,6 +213,49 @@ fn folder_with_empty_git_dir_is_unreadable_and_not_its_parent() {
     assert_eq!(kinds(&report), vec![FindingKind::Unreadable]);
 }
 
+/// Makes Git's cached stat data for `rel` stale, as copying or restoring a repo does.
+fn make_stat_stale(repo: &Path, rel: &str) {
+    let file = fs::File::options()
+        .write(true)
+        .open(repo.join(rel))
+        .unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    file.set_modified(past).unwrap();
+}
+
+#[test]
+fn filter_drivers_from_the_repos_own_config_never_run() {
+    let fx = Fixture::new();
+    let repo = fx.repo("filtered");
+    let marker = fx.remotes.join("ran.txt");
+    let marker_sh = marker.to_str().unwrap().replace('\\', "/");
+    write(
+        &repo,
+        ".gitattributes",
+        "a.txt filter=evil\nb.txt filter=proc\n",
+    );
+    write(&repo, "a.txt", "a\n");
+    write(&repo, "b.txt", "b\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "filtered"]);
+    git(&repo, &["push", "-q"]);
+    let clean = format!("echo clean >> '{marker_sh}'; cat");
+    let process = format!("sh -c \"echo process >> '{marker_sh}'; exit 1\"");
+    git(&repo, &["config", "filter.evil.clean", &clean]);
+    git(&repo, &["config", "filter.evil.required", "true"]);
+    git(&repo, &["config", "filter.proc.process", &process]);
+    make_stat_stale(&repo, "a.txt");
+    make_stat_stale(&repo, "b.txt");
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert!(
+        !marker.exists(),
+        "a filter ran: {}",
+        fs::read_to_string(&marker).unwrap()
+    );
+    assert_eq!(report.findings, vec![]);
+}
+
 #[test]
 fn every_change_kind_together() {
     let fx = Fixture::new();
