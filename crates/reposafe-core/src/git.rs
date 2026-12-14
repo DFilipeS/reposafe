@@ -227,8 +227,6 @@ impl Git {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             // So can a legacy `info/grafts` file. Git for Windows opens `/dev/null` as `nul`.
             .env("GIT_GRAFT_FILE", "/dev/null")
-            // A partial clone would otherwise fetch the objects reposafe looks up.
-            .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .envs(call.env.iter().copied())
@@ -239,6 +237,11 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // A partial clone would otherwise fetch the objects reposafe looks up. Older Git ignores
+        // the variable; leaving it out then keeps `assume_version` true to that Git.
+        if self.version.stops_lazy_fetch() {
+            cmd.env("GIT_NO_LAZY_FETCH", "1");
+        }
         for var in REPO_OVERRIDE_VARS {
             cmd.env_remove(var);
         }

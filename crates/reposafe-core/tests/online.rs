@@ -795,3 +795,62 @@ fn a_remote_url_that_isnt_utf8_is_at_risk() {
         );
     });
 }
+
+#[test]
+fn partial_clones_on_old_git_stop_before_any_call_that_reads_objects() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let source = fx.repo("tree-src");
+        commit(&source, "more.txt");
+        git(&source, &["push", "-q"]);
+        let bare = fx.remotes.join("tree-src.git");
+        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        let clone = fx.scan_root.join("treeless");
+        git(
+            &fx.scan_root,
+            &[
+                "clone",
+                "-q",
+                "--filter=tree:0",
+                "--no-checkout",
+                &file_url(&bare),
+                clone.to_str().unwrap(),
+            ],
+        );
+        // Read from the commit itself: `rev-parse HEAD^{tree}` would fetch the tree to check it.
+        let commit = std::process::Command::new("git")
+            .args(["cat-file", "commit", "HEAD"])
+            .current_dir(&clone)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .output()
+            .unwrap();
+        let tree = String::from_utf8(commit.stdout).unwrap();
+        let tree = tree
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("tree ")
+            .unwrap()
+            .to_string();
+        assert!(!has_object(&clone, &tree));
+        let git_ = Git::detect()
+            .unwrap()
+            .assume_version(reposafe_core::GitVersion(2, 44, 0));
+        let report = check_repo(
+            &git_,
+            &Network::new(git_.clone(), NetworkOptions::default()),
+            RepoLocation {
+                path: clone.clone(),
+                kind: RepoKind::WorkTree,
+            },
+        );
+        assert!(!has_object(&clone, &tree), "the scan fetched the HEAD tree");
+        assert_eq!(
+            summary(&report),
+            vec![
+                (FindingKind::LocalRemote, Level::AtRisk),
+                (FindingKind::Unreadable, Level::NotVerified)
+            ]
+        );
+    });
+}

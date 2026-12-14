@@ -349,6 +349,26 @@ fn run_checks(
     let mut ignored_finding = None;
     let mut branch = None;
     let config = RepoConfig::read(git, path)?;
+    // Older Git can't stop a partial clone from fetching objects, and nearly every check reads
+    // some, `git status` included. Only the remotes are safe to read.
+    if config.is_partial_clone() && !git.version().stops_lazy_fetch() {
+        tracing::warn!(repo = ?path, version = %git.version(), "partial clone needs Git 2.45");
+        let remotes = config.remotes(git, path)?;
+        findings.extend(local_remote::findings(path, &remotes));
+        findings.push(
+            Finding::new(
+                FindingKind::Unreadable,
+                Level::NotVerified,
+                format!(
+                    "Partial clone: checking it needs Git 2.45 or later, so reposafe doesn't \
+                     fetch missing objects; this is Git {}",
+                    git.version()
+                ),
+            )
+            .evidence("git config extensions.partialClone"),
+        );
+        return Ok((None, findings, None));
+    }
     let no_repo_filters = config.untrusted_filter_overrides();
 
     let dirs = GitDirs::resolve(location)
@@ -444,25 +464,8 @@ fn run_checks(
                 .evidence("git log -g --oneline refs/stash"),
         );
     }
-    // Older Git can't stop a partial clone from fetching the objects history checks read.
-    let lazy_fetches = config.is_partial_clone() && !git.version().stops_lazy_fetch();
-    if lazy_fetches && !remotes.is_empty() {
-        tracing::warn!(repo = ?path, version = %git.version(), "partial clone needs Git 2.45");
-        findings.push(
-            Finding::new(
-                FindingKind::Unreadable,
-                Level::NotVerified,
-                format!(
-                    "Partial clone: checking what was pushed needs Git 2.45 or later, so it \
-                     doesn't fetch missing objects; this is Git {}",
-                    git.version()
-                ),
-            )
-            .evidence("git config extensions.partialClone"),
-        );
-    }
     let mut to_check = None;
-    if let Some(refs) = refs.filter(|_| !remotes.is_empty() && !lazy_fetches) {
+    if let Some(refs) = refs.filter(|_| !remotes.is_empty()) {
         let detached_head = match is_bare {
             true => bare_detached_head(git, path)?,
             false => detached_head,
@@ -495,7 +498,7 @@ fn run_checks(
             orphan_heads,
             after,
         });
-    } else if remotes.is_empty() {
+    } else {
         findings.push(
             Finding::new(
                 FindingKind::NoRemote,
