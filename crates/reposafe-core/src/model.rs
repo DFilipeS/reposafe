@@ -61,12 +61,13 @@ pub enum FindingKind {
     LocalRemote,
     RemoteUnreachable,
     ServerCommitsMissing,
+    Offline,
     Lfs,
     IgnoredFiles,
 }
 
 impl FindingKind {
-    pub const ALL: [FindingKind; 17] = [
+    pub const ALL: [FindingKind; 18] = [
         FindingKind::Staged,
         FindingKind::Unstaged,
         FindingKind::Conflicted,
@@ -82,6 +83,7 @@ impl FindingKind {
         FindingKind::LocalRemote,
         FindingKind::RemoteUnreachable,
         FindingKind::ServerCommitsMissing,
+        FindingKind::Offline,
         FindingKind::Lfs,
         FindingKind::IgnoredFiles,
     ];
@@ -103,6 +105,7 @@ impl FindingKind {
             FindingKind::LocalRemote => "localRemote",
             FindingKind::RemoteUnreachable => "remoteUnreachable",
             FindingKind::ServerCommitsMissing => "serverCommitsMissing",
+            FindingKind::Offline => "offline",
             FindingKind::Lfs => "lfs",
             FindingKind::IgnoredFiles => "ignoredFiles",
         }

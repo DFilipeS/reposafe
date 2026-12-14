@@ -1,18 +1,36 @@
 use std::fs;
 use std::path::Path;
 
-use reposafe_core::fixture::{Fixture, git, write};
+use reposafe_core::fixture::{Fixture, git, server, write};
 use reposafe_core::{
-    Finding, FindingKind, Git, GitVersion, Level, RepoKind, RepoLocation, check_repo,
+    Finding, FindingKind, Git, GitVersion, Level, Network, NetworkOptions, RepoKind, RepoLocation,
+    check_repo,
 };
 
 fn check(path: &Path, kind: RepoKind) -> reposafe_core::RepoReport {
     let git = Git::detect().unwrap();
     check_repo(
         &git,
+        &Network::new(git.clone(), NetworkOptions::default()),
         RepoLocation {
             path: path.to_path_buf(),
             kind,
+        },
+    )
+}
+
+fn check_offline(path: &Path) -> reposafe_core::RepoReport {
+    let git = Git::detect().unwrap();
+    let options = NetworkOptions {
+        offline: true,
+        ..NetworkOptions::default()
+    };
+    check_repo(
+        &git,
+        &Network::new(git.clone(), options),
+        RepoLocation {
+            path: path.to_path_buf(),
+            kind: RepoKind::WorkTree,
         },
     )
 }
@@ -325,6 +343,7 @@ fn stashes_are_found_with_git_older_than_2_35() {
     let git = Git::detect().unwrap().assume_version(GitVersion(2, 34, 1));
     let report = check_repo(
         &git,
+        &Network::new(git.clone(), NetworkOptions::default()),
         RepoLocation {
             path: repo,
             kind: RepoKind::WorkTree,
@@ -396,9 +415,12 @@ fn ignored_files_cost_no_extra_git_call() {
     write(&repo, ".env", "x");
     write(&repo, "node_modules/a/b.js", "x");
     let git = Git::detect().unwrap();
+    let network = Network::new(git.clone(), NetworkOptions::default());
+    network.status(&server().url(&fx.remotes.join("ignored-calls.git")));
     let before = git.calls();
     let report = check_repo(
         &git,
+        &network,
         RepoLocation {
             path: repo,
             kind: RepoKind::WorkTree,
@@ -409,7 +431,7 @@ fn ignored_files_cost_no_extra_git_call() {
 }
 
 #[test]
-fn pushed_clean_repo_needs_three_git_calls() {
+fn pushed_clean_repo_needs_three_git_calls_besides_one_ls_remote_per_url() {
     let fx = Fixture::new();
     let repo = fx.repo("calls");
     for file in ["a.txt", "dir/a much longer file name.txt", "dir/b.txt", "z"] {
@@ -418,19 +440,28 @@ fn pushed_clean_repo_needs_three_git_calls() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "files"]);
     git(&repo, &["push", "-q", "origin", "main"]);
+    let runner = Git::detect().unwrap();
+    let network = Network::new(runner.clone(), NetworkOptions::default());
+    let before = runner.calls();
+    network.status(&server().url(&fx.remotes.join("calls.git")));
+    assert_eq!(
+        runner.calls() - before,
+        2,
+        "one read of core.sshCommand per scan, and the ls-remote"
+    );
     for version in ["2", "3", "4"] {
         git(&repo, &["update-index", "--index-version", version]);
-        let git = Git::detect().unwrap();
-        let before = git.calls();
+        let before = runner.calls();
         let report = check_repo(
-            &git,
+            &runner,
+            &network,
             RepoLocation {
                 path: repo.clone(),
                 kind: RepoKind::WorkTree,
             },
         );
         assert_eq!(report.findings, vec![]);
-        assert_eq!(git.calls() - before, 3, "index version {version}");
+        assert_eq!(runner.calls() - before, 3, "index version {version}");
     }
 }
 
@@ -489,7 +520,7 @@ fn tags_on_commits_no_remote_has_are_at_risk() {
     git(&repo, &["checkout", "-q", "main"]);
     git(&repo, &["branch", "-q", "-D", "gone"]);
 
-    let report = check(&repo, RepoKind::WorkTree);
+    let report = check_offline(&repo);
     let f = finding(&report, FindingKind::UnpushedTags);
     assert_eq!(f.level, Level::AtRisk);
     assert_eq!(f.message, "2 tags on commits no remote has");
@@ -502,10 +533,25 @@ fn tags_on_commits_no_remote_has_are_at_risk() {
     assert_eq!(rest.len(), 2, "{:#?}", report.findings);
     assert_eq!(rest[1].level, Level::NotVerified);
     assert_eq!(rest[1].details, vec!["pushed-commit"]);
+
+    let online = check(&repo, RepoKind::WorkTree);
+    assert_eq!(kinds(&online), vec![FindingKind::UnpushedTags]);
+    let f = &online.findings[0];
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(f.message, "3 tags that no server has");
+    assert_eq!(
+        f.details,
+        vec![
+            "pushed-commit (not on the server)",
+            "v2 (1 commit)",
+            "v3 (2 commits)"
+        ]
+    );
+    assert_eq!(f.evidence.as_deref(), Some("git push --dry-run --tags"));
 }
 
 #[test]
-fn tags_offline_are_not_verified_even_on_pushed_commits() {
+fn tags_are_not_verified_offline_and_need_the_same_object_on_the_server() {
     let fx = Fixture::new();
     let repo = fx.repo("tag-proof");
     git(&repo, &["tag", "-a", "-m", "private notes", "annotated"]);
@@ -517,7 +563,7 @@ fn tags_offline_are_not_verified_even_on_pushed_commits() {
     let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     git(&repo, &["tag", "-a", "-m", "tree", "tree-tag", tree.trim()]);
 
-    let report = check(&repo, RepoKind::WorkTree);
+    let report = check_offline(&repo);
     let f = finding(&report, FindingKind::UnpushedTags);
     assert_eq!(f.level, Level::NotVerified);
     assert_eq!(
@@ -529,8 +575,19 @@ fn tags_offline_are_not_verified_even_on_pushed_commits() {
         vec!["annotated", "blob-tag", "light", "tree-tag"]
     );
     assert_eq!(f.evidence.as_deref(), Some("git ls-remote --tags"));
-    assert_eq!(kinds(&report), vec![FindingKind::UnpushedTags]);
+    assert_eq!(
+        kinds(&report),
+        vec![FindingKind::UnpushedTags, FindingKind::Offline]
+    );
     assert_eq!(report.verdict, Level::NotVerified);
+
+    // Online, the same tags are at risk until the server has each one, then safe.
+    let online = check(&repo, RepoKind::WorkTree);
+    assert_eq!(kinds(&online), vec![FindingKind::UnpushedTags]);
+    assert_eq!(online.findings[0].level, Level::AtRisk);
+    assert_eq!(online.findings[0].details.len(), 4);
+    git(&repo, &["push", "-q", "origin", "--tags"]);
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
 }
 
 #[test]
@@ -573,15 +630,8 @@ fn bare_repo_gets_commit_checks() {
             bare.to_str().unwrap(),
         ],
     );
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://example.invalid/app.git",
-        ],
-    );
+    let source = server().url(&fx.remotes.join("source.git"));
+    git(&bare, &["remote", "set-url", "origin", &source]);
     git(&bare, &["update-ref", "refs/remotes/origin/main", "main~1"]);
     let report = check(&bare, RepoKind::Bare);
     assert_eq!(kinds(&report), vec![FindingKind::UnpushedCommits]);
@@ -881,7 +931,10 @@ fn remote_pointing_at_a_missing_folder_is_at_risk() {
         f.message,
         "Remote old points to a folder that doesn't exist"
     );
-    assert_eq!(kinds(&report), vec![FindingKind::LocalRemote]);
+    assert_eq!(
+        kinds(&report),
+        vec![FindingKind::LocalRemote, FindingKind::RemoteUnreachable]
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -926,9 +979,14 @@ fn repos_using_git_lfs_are_not_verified() {
         &fx.scan_root,
         &["init", "-q", "--bare", bare.to_str().unwrap()],
     );
+    let empty_server = fx.remotes.join("empty.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", empty_server.to_str().unwrap()],
+    );
     git(
         &bare,
-        &["remote", "add", "origin", "https://example.invalid/x.git"],
+        &["remote", "add", "origin", &server().url(&empty_server)],
     );
     fs::create_dir_all(bare.join("lfs/objects")).unwrap();
 
@@ -1048,15 +1106,8 @@ fn pushed_bare(fx: &Fixture, name: &str) -> std::path::PathBuf {
             bare.to_str().unwrap(),
         ],
     );
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://example.invalid/repo",
-        ],
-    );
+    let source = server().url(&fx.remotes.join(format!("{name}-src.git")));
+    git(&bare, &["remote", "set-url", "origin", &source]);
     git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
     bare
 }
@@ -1116,15 +1167,8 @@ fn detached_head_of_a_reftable_bare_repo_is_found() {
             bare.to_str().unwrap(),
         ],
     );
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://example.invalid/repo",
-        ],
-    );
+    let source = server().url(&fx.remotes.join("reftable-src.git"));
+    git(&bare, &["remote", "set-url", "origin", &source]);
     git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
     let tree = git(&bare, &["rev-parse", "main^{tree}"]);
     let private = git(
@@ -1200,11 +1244,13 @@ fn git_dir_whose_name_ends_in_a_space_is_found() {
     write(&repo, "x", "original\n");
     git(&repo, &["add", "x"]);
     git(&repo, &["commit", "-q", "-m", "x"]);
+    let served = fx.remotes.join("separate.git");
     git(
-        &repo,
-        &["remote", "add", "origin", "https://example.invalid/repo"],
+        &fx.remotes,
+        &["init", "-q", "--bare", served.to_str().unwrap()],
     );
-    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&repo, &["remote", "add", "origin", &server().url(&served)]);
+    git(&repo, &["push", "-q", "origin", "main"]);
     git(&repo, &["update-index", "--assume-unchanged", "x"]);
     write(&repo, "x", "edited\n");
 

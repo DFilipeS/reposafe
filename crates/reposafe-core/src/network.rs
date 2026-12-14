@@ -5,7 +5,8 @@
 //! `protocol.*.allow` and the like). Your global config still applies. Calls never prompt.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -89,14 +90,18 @@ pub struct Network {
 struct Inner {
     git: Git,
     options: NetworkOptions,
-    dir: tempfile::TempDir,
-    env: Vec<(String, String)>,
+    setup: OnceLock<Result<Setup, String>>,
     state: Mutex<State>,
 }
 
-impl Network {
-    /// Creates the empty folder calls run in and reads which SSH command you use.
-    pub fn new(git: Git, options: NetworkOptions) -> Result<Self, GitError> {
+/// The empty folder calls run in, and their environment. Made on the first call.
+struct Setup {
+    dir: tempfile::TempDir,
+    env: Vec<(String, String)>,
+}
+
+impl Setup {
+    fn new(git: &Git) -> std::io::Result<Self> {
         let dir = tempfile::Builder::new().prefix("reposafe-").tempdir()?;
         let user_ssh = match std::env::var("GIT_SSH_COMMAND") {
             Ok(cmd) if !cmd.is_empty() => Some(cmd),
@@ -117,15 +122,20 @@ impl Network {
             ("SSH_ASKPASS".into(), String::new()),
             ("GIT_SSH_COMMAND".into(), ssh),
         ];
-        Ok(Self {
+        Ok(Self { dir, env })
+    }
+}
+
+impl Network {
+    pub fn new(git: Git, options: NetworkOptions) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 git,
                 options,
-                dir,
-                env,
+                setup: OnceLock::new(),
                 state: Mutex::default(),
             }),
-        })
+        }
     }
 
     pub fn options(&self) -> &NetworkOptions {
@@ -201,13 +211,30 @@ impl Inner {
     }
 
     fn ls_remote(&self, url: &str) -> RemoteStatus {
-        let env: Vec<(&str, &str)> = self
+        let setup = self.setup.get_or_init(|| {
+            Setup::new(&self.git).map_err(|err| {
+                tracing::error!(%err, "couldn't create a folder for network calls");
+                format!("couldn't create a folder for network calls: {err}")
+            })
+        });
+        let setup = match setup {
+            Ok(setup) => setup,
+            Err(message) => {
+                return RemoteStatus {
+                    url: url.to_string(),
+                    state: RemoteState::Unreachable,
+                    refs: Vec::new(),
+                    message: Some(message.clone()),
+                };
+            }
+        };
+        let env: Vec<(&str, &str)> = setup
             .env
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let result = self.git.run_with_timeout(
-            self.dir.path(),
+            setup.dir.path(),
             ["ls-remote", "--heads", "--tags", "--", url],
             &env,
             self.options.timeout,
@@ -329,6 +356,17 @@ fn batch_ssh_command(user_command: Option<&str>, git_ssh: Option<&str>) -> Strin
         format!("{base} -batch")
     } else {
         format!("{base} -o BatchMode=yes")
+    }
+}
+
+/// The URL to give `ls-remote` from outside the repo: a relative folder path becomes absolute.
+pub(crate) fn absolute_url(url: &str, repo: &Path) -> String {
+    match crate::local_remote::local_path(url, repo) {
+        Some(path) if !url.contains("://") => {
+            let path: PathBuf = dunce::simplified(&path).to_path_buf();
+            path.to_string_lossy().into_owned()
+        }
+        _ => url.to_string(),
     }
 }
 

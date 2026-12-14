@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::config::RepoConfig;
+use crate::config::{Remote, RepoConfig};
 use crate::git::{Git, GitError, path_from_bytes};
 use crate::gitdir::GitDirs;
 use crate::ignored::{self, IgnoredFilesOptions};
 use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
+use crate::network::{Network, RemoteState, RemoteStatus, ServerRef, absolute_url};
 use crate::refs::{Pushed, RefCheck, Refs, unpushed_findings};
 use crate::walk::{WalkOptions, walk_reaches};
 
@@ -19,17 +22,194 @@ pub struct CheckOptions {
     pub ignored_files: IgnoredFilesOptions,
 }
 
-/// Runs every check on one repo with the default options. Never fails: problems become findings.
-pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
-    check_repo_with(git, location, &CheckOptions::default())
+/// Runs every check on one repo with the default options, waiting for its servers. Never
+/// fails: problems become findings.
+pub fn check_repo(git: &Git, network: &Network, location: RepoLocation) -> RepoReport {
+    check_repo_with(git, network, location, &CheckOptions::default())
 }
 
 /// [`check_repo`] for a repo found by a walk with `options`.
-pub fn check_repo_with(git: &Git, location: RepoLocation, options: &CheckOptions) -> RepoReport {
-    match run_checks(git, &location, options) {
-        Ok((branch, findings)) => RepoReport::new(location, branch, findings),
-        Err(err) => RepoReport::new(location, None, vec![unreadable(&err)]),
+pub fn check_repo_with(
+    git: &Git,
+    network: &Network,
+    location: RepoLocation,
+    options: &CheckOptions,
+) -> RepoReport {
+    let pending = start_check(git, location, options, network.options().offline);
+    let servers = pending
+        .urls()
+        .into_iter()
+        .map(|url| {
+            let status = network.status(&url);
+            (url, status)
+        })
+        .collect();
+    pending.finish(git, &servers)
+}
+
+/// Runs the checks that need no server. [`PendingCheck::finish`] does the rest once the
+/// servers of [`PendingCheck::urls`] have answered, so a scan never waits on the network.
+pub fn start_check(
+    git: &Git,
+    location: RepoLocation,
+    options: &CheckOptions,
+    offline: bool,
+) -> PendingCheck {
+    let (branch, findings, refs) = match run_checks(git, &location, options) {
+        Ok(local) => local,
+        Err(err) => (None, vec![unreadable(&err)], None),
+    };
+    PendingCheck {
+        location,
+        branch,
+        findings,
+        refs,
+        offline,
     }
+}
+
+/// A repo whose local checks are done and whose remote checks wait for its servers.
+pub struct PendingCheck {
+    location: RepoLocation,
+    branch: Option<String>,
+    findings: Vec<Finding>,
+    refs: Option<RefsToCheck>,
+    offline: bool,
+}
+
+struct RefsToCheck {
+    refs: Refs,
+    remotes: Vec<Remote>,
+    detached_head: Option<String>,
+    shared_refs: bool,
+    orphan_heads: Vec<(String, String)>,
+    /// Local findings reported after the unpushed work, such as legacy grafts.
+    after: Vec<Finding>,
+}
+
+impl RefsToCheck {
+    fn check(&self) -> RefCheck<'_> {
+        RefCheck {
+            detached_head: self.detached_head.as_deref(),
+            shared_refs: self.shared_refs,
+            orphan_heads: self.orphan_heads.clone(),
+        }
+    }
+}
+
+impl PendingCheck {
+    /// Server URLs whose branches and tags [`PendingCheck::finish`] needs: every fetch and push
+    /// URL of every remote. None offline.
+    pub fn urls(&self) -> Vec<String> {
+        let Some(refs) = self.refs.as_ref().filter(|_| !self.offline) else {
+            return Vec::new();
+        };
+        let mut urls: Vec<String> = refs
+            .remotes
+            .iter()
+            .flat_map(Remote::all_urls)
+            .map(|url| absolute_url(url, &self.location.path))
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls
+    }
+
+    pub(crate) fn push_finding(&mut self, finding: Finding) {
+        self.findings.push(finding);
+    }
+
+    /// Compares local work with what the servers reported, keyed by URL as in
+    /// [`PendingCheck::urls`].
+    pub fn finish(self, git: &Git, servers: &HashMap<String, Arc<RemoteStatus>>) -> RepoReport {
+        let Self {
+            location,
+            branch,
+            mut findings,
+            refs,
+            offline,
+        } = self;
+        let Some(to_check) = refs else {
+            return RepoReport::new(location, branch, findings);
+        };
+        match remote_findings(git, &location.path, &to_check, offline, servers) {
+            Ok(more) => {
+                findings.extend(more);
+                findings.extend(to_check.after);
+                RepoReport::new(location, branch, findings)
+            }
+            Err(err) => RepoReport::new(location, None, vec![unreadable(&err)]),
+        }
+    }
+}
+
+/// Reachability of every URL, then unpushed work against what the push URLs' servers have.
+/// A fetch URL that differs from the push URL is checked for reachability only: pushes don't
+/// go there.
+fn remote_findings(
+    git: &Git,
+    path: &Path,
+    to_check: &RefsToCheck,
+    offline: bool,
+    servers: &HashMap<String, Arc<RemoteStatus>>,
+) -> Result<Vec<Finding>, GitError> {
+    if offline {
+        let pushed = Pushed::offline(&to_check.refs);
+        let mut findings = unpushed_findings(git, path, &to_check.refs, &pushed, to_check.check())?;
+        findings.push(
+            Finding::new(
+                FindingKind::Offline,
+                Level::NotVerified,
+                "Offline, so reposafe didn't ask the servers whether they still have the work",
+            )
+            .evidence("git ls-remote"),
+        );
+        return Ok(findings);
+    }
+    let mut findings = Vec::new();
+    let mut live: Vec<ServerRef> = Vec::new();
+    for remote in &to_check.remotes {
+        for url in remote.all_urls() {
+            let Some(status) = servers.get(&absolute_url(url, path)) else {
+                continue;
+            };
+            let message = match status.state {
+                RemoteState::Reachable => {
+                    if remote.push_urls.iter().any(|u| u == url) {
+                        live.extend(status.refs.iter().cloned());
+                    }
+                    continue;
+                }
+                RemoteState::Unreachable => format!("Remote {} can't be reached", remote.name),
+                RemoteState::AuthRefused => {
+                    format!("Remote {} refused authentication", remote.name)
+                }
+                RemoteState::NotFound => {
+                    format!("Remote {} has no repository at {url}", remote.name)
+                }
+            };
+            let reason = status.message.as_deref().unwrap_or_default();
+            findings.push(
+                Finding::new(
+                    FindingKind::RemoteUnreachable,
+                    Level::AtRisk,
+                    format!("{message}:\n{reason}"),
+                )
+                .details(vec![url.to_string()])
+                .evidence(format!("git ls-remote {url}")),
+            );
+        }
+    }
+    let check = to_check.check();
+    let pushed = Pushed::online(git, path, &to_check.refs, &live, &check)?;
+    findings.extend(unpushed_findings(
+        git,
+        path,
+        &to_check.refs,
+        &pushed,
+        check,
+    )?);
+    Ok(findings)
 }
 
 /// The other working trees of the same repository: its main working tree and linked worktrees.
@@ -120,11 +300,13 @@ fn list_worktrees(
     Ok(related)
 }
 
+type LocalChecks = (Option<String>, Vec<Finding>, Option<RefsToCheck>);
+
 fn run_checks(
     git: &Git,
     location: &RepoLocation,
     options: &CheckOptions,
-) -> Result<(Option<String>, Vec<Finding>), GitError> {
+) -> Result<LocalChecks, GitError> {
     let path = &location.path;
     let mut findings = Vec::new();
     let mut ignored_finding = None;
@@ -225,6 +407,7 @@ fn run_checks(
                 .evidence("git log -g --oneline refs/stash"),
         );
     }
+    let mut to_check = None;
     if let Some(refs) = refs.filter(|_| !remotes.is_empty()) {
         let detached_head = match is_bare {
             true => bare_detached_head(git, path)?,
@@ -235,18 +418,12 @@ fn run_checks(
         if let Some(dirs) = dirs.as_ref().filter(|_| shared_refs) {
             orphan_heads = unlinked_worktrees(git, path, dirs, &mut findings)?;
         }
-        let check = RefCheck {
-            detached_head: detached_head.as_deref(),
-            shared_refs,
-            orphan_heads,
-        };
-        let pushed = Pushed::offline(&refs);
-        findings.extend(unpushed_findings(git, path, &refs, &pushed, check)?);
+        let mut after = Vec::new();
         // reposafe reads history without grafts, but the file is local-only state.
         if let Some(dirs) = dirs.as_ref().filter(|_| shared_refs)
             && dirs.common_dir.join("info/grafts").exists()
         {
-            findings.push(
+            after.push(
                 Finding::new(
                     FindingKind::UnpushedCommits,
                     Level::AtRisk,
@@ -256,6 +433,14 @@ fn run_checks(
                 .evidence("git rev-parse --git-path info/grafts"),
             );
         }
+        to_check = Some(RefsToCheck {
+            refs,
+            remotes,
+            detached_head,
+            shared_refs,
+            orphan_heads,
+            after,
+        });
     } else {
         findings.push(
             Finding::new(
@@ -267,8 +452,12 @@ fn run_checks(
         );
     }
 
-    findings.extend(ignored_finding);
-    Ok((branch, findings))
+    // Ignored files come last, after the remote checks a pending repo still has to run.
+    match to_check.as_mut() {
+        Some(to_check) => to_check.after.extend(ignored_finding),
+        None => findings.extend(ignored_finding),
+    }
+    Ok((branch, findings, to_check))
 }
 
 /// Work `git status` doesn't show, found from the index: files marked skip-worktree or

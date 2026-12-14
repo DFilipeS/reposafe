@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use reposafe_core::fixture::{Fixture, git, write};
+use reposafe_core::fixture::{Fixture, git, server, write};
 use reposafe_core::{FindingKind, Git, RepoKind, RepoReport, ScanEvent, ScanOptions, scan};
 
 fn scan_all(roots: &[PathBuf]) -> Vec<RepoReport> {
@@ -72,9 +72,14 @@ fn main_repo_of_a_linked_worktree_is_scanned_and_reports_branches_once() {
     write(&main, "a.txt", "a");
     git(&main, &["add", "a.txt"]);
     git(&main, &["commit", "-q", "-m", "a"]);
+    let empty_server = fx.remotes.join("m.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", empty_server.to_str().unwrap()],
+    );
     git(
         &main,
-        &["remote", "add", "origin", "https://example.invalid/m.git"],
+        &["remote", "add", "origin", &server().url(&empty_server)],
     );
     let worktree = fx.scan_root.join("wt");
     add_worktree(&main, &worktree, "feature");
@@ -335,15 +340,8 @@ fn repos_inside_a_worktree_inside_a_bare_repo_are_scanned() {
         ],
     );
     std::fs::remove_dir_all(&source).unwrap();
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://example.invalid/repo",
-        ],
-    );
+    let served = server().url(&fx.remotes.join("source.git"));
+    git(&bare, &["remote", "set-url", "origin", &served]);
     git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
     git(&bare, &["worktree", "add", "-q", "--detach", "./wt"]);
     let worktree = bare.join("wt");

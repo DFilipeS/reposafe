@@ -18,7 +18,7 @@ pub mod settings;
 pub mod walk;
 
 pub use acknowledge::{Acknowledgement, append_acknowledgement, apply_acknowledgements};
-pub use check::{CheckOptions, check_repo, check_repo_with};
+pub use check::{CheckOptions, PendingCheck, check_repo, check_repo_with, start_check};
 pub use git::{Git, GitError, GitVersion};
 pub use ignored::{DEFAULT_REBUILDABLE, IgnoredFilesOptions};
 pub use model::{

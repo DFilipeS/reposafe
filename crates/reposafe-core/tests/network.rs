@@ -12,7 +12,6 @@ fn network(timeout: Duration, per_host_limit: usize) -> Network {
             ..NetworkOptions::default()
         },
     )
-    .unwrap()
 }
 
 #[test]

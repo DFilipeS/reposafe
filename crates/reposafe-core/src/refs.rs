@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::git::{Git, GitError};
 use crate::model::{Finding, FindingKind, Level};
+use crate::network::ServerRef;
 
 /// A local tag.
 #[derive(Debug, PartialEq, Eq)]
@@ -115,16 +116,103 @@ pub(crate) struct Pushed {
     pub tips: HashSet<String>,
     /// Tag names with the object each points at on the server, or `None` when unknown.
     pub tags: Option<HashMap<String, String>>,
+    /// A server has a tip that isn't on this disk, so commits outside `tips` may still be on
+    /// that server. Only a fetch can tell.
+    pub missing: bool,
 }
 
 impl Pushed {
     /// Offline, the remote-tracking refs from the last fetch or push. They don't record which
-    /// tags a server has. Online mode builds this from what the servers report instead.
+    /// tags a server has.
     pub fn offline(refs: &Refs) -> Self {
         Self {
             tips: refs.remote_tips.iter().cloned().collect(),
             tags: None,
+            missing: false,
         }
+    }
+
+    /// Online, the branches and tags the servers of the push URLs report now.
+    ///
+    /// Costs no git call when every local tip is itself a server tip. Otherwise one
+    /// `cat-file` finds which server tips no local ref points at are on this disk.
+    pub fn online(
+        git: &Git,
+        repo: &Path,
+        refs: &Refs,
+        server: &[ServerRef],
+        check: &RefCheck,
+    ) -> Result<Self, GitError> {
+        let detached_head = check.detached_head;
+        let orphans = check.orphan_heads.iter().map(|(_, oid)| oid.as_str());
+        let tags = server
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.name.strip_prefix("refs/tags/")?.to_string(),
+                    r.oid.clone(),
+                ))
+            })
+            .collect();
+        let candidates: HashSet<&str> = server
+            .iter()
+            .map(|r| r.peeled.as_deref().unwrap_or(&r.oid))
+            .collect();
+        let mut local = refs
+            .branches
+            .iter()
+            .map(|(_, oid)| oid.as_str())
+            .chain(refs.tags.iter().filter_map(|t| t.commit.as_deref()))
+            .chain(refs.replacements.iter().filter_map(|(_, c)| c.as_deref()))
+            .chain(orphans.clone())
+            .chain(detached_head);
+        if local.all(|oid| candidates.contains(oid)) {
+            // Nothing will be traced, so tips that aren't on this disk don't matter.
+            return Ok(Self {
+                tips: candidates.into_iter().map(String::from).collect(),
+                tags: Some(tags),
+                missing: false,
+            });
+        }
+        let known: HashSet<&str> = refs
+            .branches
+            .iter()
+            .map(|(_, oid)| oid.as_str())
+            .chain(refs.tags.iter().filter_map(|t| t.commit.as_deref()))
+            .chain(refs.remote_tips.iter().map(String::as_str))
+            .chain(orphans)
+            .chain(detached_head)
+            .collect();
+        let mut tips = HashSet::new();
+        let mut unknown = Vec::new();
+        for oid in candidates {
+            if known.contains(oid) {
+                tips.insert(oid.to_string());
+            } else {
+                unknown.push(oid);
+            }
+        }
+        let mut missing = false;
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            let input: String = unknown.iter().map(|oid| format!("{oid}\n")).collect();
+            let out = git.run_with_input(repo, ["cat-file", "--batch-check"], input.as_bytes())?;
+            for line in String::from_utf8_lossy(&out).lines() {
+                let mut fields = line.split(' ');
+                match (fields.next(), fields.next()) {
+                    (Some(_), Some("missing")) => missing = true,
+                    (Some(oid), Some("commit")) => {
+                        tips.insert(oid.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            tips,
+            tags: Some(tags),
+            missing,
+        })
     }
 }
 
@@ -203,7 +291,9 @@ pub(crate) fn unpushed_findings(
     if check.shared_refs {
         for (name, oid) in &branches {
             let n = graph.reachable(oid).len();
-            if n > 0 {
+            if n > 0 && pushed.missing {
+                findings.push(not_fetched(n, &format!("on branch {name}"), name));
+            } else if n > 0 {
                 findings.push(
                     Finding::new(
                         FindingKind::UnpushedCommits,
@@ -248,7 +338,9 @@ pub(crate) fn unpushed_findings(
             .into_iter()
             .filter(|c| !on_branches.contains(c))
             .count();
-        if n > 0 {
+        if n > 0 && pushed.missing {
+            findings.push(not_fetched(n, "on detached HEAD", head));
+        } else if n > 0 {
             findings.push(
                 Finding::new(
                     FindingKind::DetachedHead,
@@ -312,14 +404,22 @@ fn tag_findings(tags: &[Tag], pushed: &Pushed, graph: &Graph) -> Vec<Finding> {
     }
     let mut findings = Vec::new();
     if !at_risk.is_empty() {
+        // Online, a tag can be missing from the server even on a pushed commit.
+        let (what, evidence) = match pushed.tags {
+            None => (
+                "on commits no remote has",
+                "git log --oneline --tags --not --remotes",
+            ),
+            Some(_) => ("that no server has", "git push --dry-run --tags"),
+        };
         let message = match at_risk.len() {
-            1 => "1 tag on commits no remote has".to_string(),
-            n => format!("{n} tags on commits no remote has"),
+            1 => format!("1 tag {what}"),
+            n => format!("{n} tags {what}"),
         };
         findings.push(
             Finding::new(FindingKind::UnpushedTags, Level::AtRisk, message)
                 .details(at_risk)
-                .evidence("git log --oneline --tags --not --remotes"),
+                .evidence(evidence),
         );
     }
     if !unverified.is_empty() {
@@ -337,6 +437,21 @@ fn tag_findings(tags: &[Tag], pushed: &Pushed, graph: &Graph) -> Vec<Finding> {
         );
     }
     findings
+}
+
+/// Commits no server tip on this disk contains, while a server has a tip this disk lacks.
+fn not_fetched(n: usize, place: &str, detail: &str) -> Finding {
+    Finding::new(
+        FindingKind::ServerCommitsMissing,
+        Level::NotVerified,
+        format!(
+            "{} {place} that no server tip on this disk has; a server has commits this disk \
+             doesn't, so run `git fetch` to check",
+            commits(n)
+        ),
+    )
+    .details(vec![detail.to_string()])
+    .evidence("git fetch")
 }
 
 fn commits(n: usize) -> String {
