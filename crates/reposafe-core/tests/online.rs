@@ -94,6 +94,11 @@ fn branch_deleted_on_the_server_counts_as_unpushed_despite_its_stale_remote_ref(
     let f = finding(&report, FindingKind::UnpushedCommits);
     assert_eq!(f.message, "1 commit on branch feature that no remote has");
     assert_eq!(f.details, vec!["feature"]);
+    // Without a fetch, the stale origin/feature would hide the commit from this command.
+    assert_eq!(
+        f.evidence.as_deref(),
+        Some("git fetch --prune && git log --oneline feature --not --remotes")
+    );
 
     let offline = check_with(&repo, offline());
     assert_eq!(

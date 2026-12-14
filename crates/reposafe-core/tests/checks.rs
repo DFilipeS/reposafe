@@ -486,7 +486,7 @@ fn unpushed_commits_are_reported_per_branch() {
     assert_eq!(found[0].details, vec!["feature"]);
     assert_eq!(
         found[0].evidence.as_deref(),
-        Some("git log --oneline feature --not --remotes")
+        Some("git fetch --prune && git log --oneline feature --not --remotes")
     );
     assert_eq!(
         found[1].message,
@@ -605,7 +605,7 @@ fn detached_head_with_commits_on_no_branch_is_at_risk() {
     assert_eq!(f.message, "Detached HEAD has 2 commits on no branch");
     assert_eq!(
         f.evidence.as_deref(),
-        Some("git log --oneline HEAD --not --remotes --branches")
+        Some("git fetch --prune && git log --oneline HEAD --not --remotes --branches")
     );
     assert_eq!(kinds(&report), vec![FindingKind::DetachedHead]);
 

@@ -132,6 +132,15 @@ impl Pushed {
         }
     }
 
+    /// Online, remote-tracking refs can be stale, so evidence commands fetch before comparing.
+    fn fetch_first(&self) -> &'static str {
+        if self.tags.is_some() {
+            "git fetch --prune && "
+        } else {
+            ""
+        }
+    }
+
     /// Online, the branches and tags the servers of the push URLs report now.
     ///
     /// Costs no git call when every local tip is itself a server tip. Otherwise one
@@ -301,7 +310,10 @@ pub(crate) fn unpushed_findings(
                         format!("{} on branch {name} that no remote has", commits(n)),
                     )
                     .details(vec![name.clone()])
-                    .evidence(format!("git log --oneline {name} --not --remotes")),
+                    .evidence(format!(
+                        "{}git log --oneline {name} --not --remotes",
+                        pushed.fetch_first()
+                    )),
                 );
             }
         }
@@ -348,7 +360,10 @@ pub(crate) fn unpushed_findings(
                     format!("Detached HEAD has {} on no branch", commits(n)),
                 )
                 .details(vec![head.to_string()])
-                .evidence("git log --oneline HEAD --not --remotes --branches"),
+                .evidence(format!(
+                    "{}git log --oneline HEAD --not --remotes --branches",
+                    pushed.fetch_first()
+                )),
             );
         }
     }
