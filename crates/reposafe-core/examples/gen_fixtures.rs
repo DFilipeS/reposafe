@@ -1,6 +1,6 @@
 //! Generates a tree of fixture repos for timing scans: `gen_fixtures <dir> <count>`.
 //! Repos go in `<dir>/scan` and share a remote URL that is never contacted. Every tenth repo has
-//! an uncommitted change, so the scan exercises findings too.
+//! an uncommitted change and every fifth an unpushed branch, so the scan exercises findings too.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -29,6 +29,13 @@ fn main() {
         git(&repo, &["commit", "-q", "-m", "initial"]);
         git(&repo, &["remote", "add", "origin", remote]);
         git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        if i % 5 == 1 {
+            git(&repo, &["checkout", "-q", "-b", "wip"]);
+            write(&repo, "src/wip.txt", "wip\n");
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-q", "-m", "wip"]);
+            git(&repo, &["checkout", "-q", "main"]);
+        }
         if i % 10 == 0 {
             write(&repo, "src/file0.txt", "edited\n");
         }
