@@ -12,6 +12,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
     switch::Switch,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -1041,7 +1042,6 @@ impl ReposafeApp {
         v_flex()
             .id("details")
             .size_full()
-            .overflow_y_scroll()
             .p_4()
             .gap_3()
             .child(
@@ -1073,6 +1073,7 @@ impl ReposafeApp {
                 )
             })
             .children(findings)
+            .overflow_y_scrollbar()
             .into_any_element()
     }
 
@@ -1218,6 +1219,8 @@ impl Render for ReposafeApp {
                         div()
                             .w(px(440.))
                             .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
                             .rounded_md()
                             .border_1()
                             .border_color(cx.theme().border)
