@@ -1,5 +1,6 @@
 //! Scanner and checks behind reposafe.
 
+pub mod acknowledge;
 pub mod check;
 mod config;
 #[cfg(feature = "fixture")]
@@ -11,6 +12,7 @@ mod local_remote;
 pub mod model;
 mod refs;
 pub mod scan;
+pub mod settings;
 pub mod walk;
 
 pub use check::check_repo;
