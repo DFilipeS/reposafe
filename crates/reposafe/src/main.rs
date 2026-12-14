@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::Parser;
 use reposafe_core::{
-    Git, Level, NetworkOptions, RepoReport, ScanEvent, ScanOptions, Settings, WalkError,
+    Git, Level, NetworkOptions, RepoReport, ScanEvent, ScanOptions, ScanTally, Settings, WalkError,
     apply_acknowledgements, settings,
 };
 use serde_json::json;
@@ -109,6 +109,8 @@ struct Outcome {
     walk_errors: Vec<WalkError>,
     warnings: Vec<String>,
     elapsed: Duration,
+    /// Repos the scan found but never checked, which only a bug in the scan can cause.
+    unchecked: Vec<PathBuf>,
 }
 
 fn run(cli: &Cli) -> Result<u8, String> {
@@ -156,6 +158,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
         network: network_options(cli, &settings)?,
     };
     let mut outcome = collect(reposafe_core::scan(git.clone(), options));
+    if let Some(message) = unfinished(&outcome) {
+        return Err(message);
+    }
     let file = settings.file.as_deref().map(|f| f.display().to_string());
     for entry in apply_acknowledgements(&mut outcome.reports, &settings.acknowledge) {
         let warning = format!(
@@ -211,7 +216,9 @@ fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
     let mut progress = Progress::new();
     let mut reports = Vec::new();
     let mut walk_errors = Vec::new();
+    let mut tally = ScanTally::default();
     for event in events {
+        tally.record(&event);
         match event {
             ScanEvent::Found(_) => progress.found += 1,
             ScanEvent::Checked(report) => {
@@ -230,7 +237,26 @@ fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
         walk_errors,
         warnings: Vec::new(),
         elapsed: start.elapsed(),
+        unchecked: tally.unchecked(),
     }
+}
+
+/// Why the scan can't be trusted when it ended without checking every repo it found.
+fn unfinished(outcome: &Outcome) -> Option<String> {
+    if outcome.unchecked.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = outcome
+        .unchecked
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    tracing::error!(?names, "scan ended without checking every repo");
+    Some(format!(
+        "the scan ended before checking {} of the repos it found, so it can't tell whether they are safe: {}",
+        names.len(),
+        names.join(", ")
+    ))
 }
 
 /// A live count on stderr, shown only when stderr is a terminal.
@@ -270,6 +296,9 @@ impl Progress {
 }
 
 fn exit_code(outcome: &Outcome) -> u8 {
+    if !outcome.unchecked.is_empty() {
+        return EXIT_ERROR;
+    }
     let worst = outcome.reports.iter().map(|r| r.verdict).max();
     if worst == Some(Level::AtRisk) {
         EXIT_AT_RISK
@@ -415,4 +444,38 @@ fn print_json(
         "{}",
         serde_json::to_string_pretty(&report).expect("report serializes")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reposafe_core::{RepoKind, RepoLocation};
+
+    fn location(name: &str) -> RepoLocation {
+        RepoLocation {
+            path: PathBuf::from(name),
+            kind: RepoKind::WorkTree,
+        }
+    }
+
+    #[test]
+    fn a_scan_that_checks_fewer_repos_than_it_found_is_an_error() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(ScanEvent::Found(location("a"))).unwrap();
+        tx.send(ScanEvent::Found(location("b"))).unwrap();
+        tx.send(ScanEvent::Checked(RepoReport::new(
+            location("a"),
+            None,
+            vec![],
+        )))
+        .unwrap();
+        drop(tx);
+        let outcome = collect(rx);
+        assert_eq!(exit_code(&outcome), EXIT_ERROR);
+        let message = unfinished(&outcome).unwrap();
+        assert!(
+            message.contains("1 of the repos") && message.ends_with(": b"),
+            "{message}"
+        );
+    }
 }

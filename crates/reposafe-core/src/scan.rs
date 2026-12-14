@@ -97,6 +97,39 @@ impl Queue {
     }
 }
 
+/// Which repos a scan found and which it checked, from its events. A scan that ends with repos
+/// found but never checked didn't finish, whatever the reports say.
+#[derive(Debug, Default)]
+pub struct ScanTally {
+    found: Vec<PathBuf>,
+    checked: HashSet<PathBuf>,
+}
+
+impl ScanTally {
+    pub fn record(&mut self, event: &ScanEvent) {
+        match event {
+            ScanEvent::Found(location) => self.found.push(location.path.clone()),
+            ScanEvent::Checked(report) => {
+                self.checked.insert(report.path.clone());
+            }
+            ScanEvent::WalkError(_) => {}
+        }
+    }
+
+    /// Repos found but never checked, sorted.
+    pub fn unchecked(&self) -> Vec<PathBuf> {
+        let mut missing: Vec<PathBuf> = self
+            .found
+            .iter()
+            .filter(|p| !self.checked.contains(*p))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+}
+
 /// Starts a scan in the background and returns its events as they happen.
 ///
 /// Each repo is checked as soon as the walk finds it. Linked worktrees and main repos of

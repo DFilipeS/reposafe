@@ -25,6 +25,6 @@ pub use model::{
     Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport, ScanEvent, WalkError,
 };
 pub use network::{Network, NetworkOptions, RemoteState, RemoteStatus, ServerRef};
-pub use scan::{ScanOptions, scan};
+pub use scan::{ScanOptions, ScanTally, scan};
 pub use settings::{Settings, SettingsError};
 pub use walk::WalkOptions;
