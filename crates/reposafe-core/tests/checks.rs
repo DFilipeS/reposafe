@@ -1066,3 +1066,15 @@ fn hidden_mode_changes_deletions_and_symlink_retargets_are_found() {
     assert_eq!(f.details, vec!["exec.txt", "gone.txt", "s", "skipped.txt"]);
     assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
 }
+
+#[test]
+fn lfs_rule_after_a_line_that_isnt_utf8_is_found() {
+    let fx = Fixture::new();
+    let repo = fx.repo("lfs-bytes");
+    fs::write(repo.join(".gitattributes"), b"# \xff\n*.dat filter=lfs\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "attributes"]);
+    git(&repo, &["push", "-q"]);
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(kinds(&report), vec![FindingKind::Lfs]);
+}

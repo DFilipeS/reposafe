@@ -162,14 +162,20 @@ fn run_checks(
     if let Some(dirs) = &dirs {
         findings.extend(operation_findings(dirs));
         let worktree = (location.kind != RepoKind::Bare).then_some(path.as_path());
-        if dirs.uses_lfs(worktree) {
+        let message = match dirs.uses_lfs(worktree) {
+            Ok(true) => {
+                "Uses Git LFS; reposafe v1 doesn't check that LFS files were pushed".to_string()
+            }
+            Ok(false) => String::new(),
+            Err(err) => {
+                tracing::warn!(repo = ?path, %err, "couldn't read .gitattributes");
+                format!("Couldn't read .gitattributes to check for Git LFS: {err}")
+            }
+        };
+        if !message.is_empty() {
             findings.push(
-                Finding::new(
-                    FindingKind::Lfs,
-                    Level::NotVerified,
-                    "Uses Git LFS; reposafe v1 doesn't check that LFS files were pushed",
-                )
-                .evidence("git lfs status"),
+                Finding::new(FindingKind::Lfs, Level::NotVerified, message)
+                    .evidence("git lfs status"),
             );
         }
     }

@@ -83,12 +83,21 @@ impl GitDirs {
     }
 
     /// Git LFS keeps its files in `lfs` in the git dir, and `.gitattributes` routes paths to it.
-    pub fn uses_lfs(&self, worktree: Option<&Path>) -> bool {
-        self.common_dir.join("lfs").is_dir()
-            || worktree.is_some_and(|w| {
-                fs::read_to_string(w.join(".gitattributes"))
-                    .is_ok_and(|text| text.contains("filter=lfs"))
-            })
+    ///
+    /// A nested `.gitattributes` alone isn't read: once Git LFS has stored or checked out any
+    /// file, the `lfs` folder exists, so a repo with LFS content is caught either way.
+    pub fn uses_lfs(&self, worktree: Option<&Path>) -> io::Result<bool> {
+        if self.common_dir.join("lfs").is_dir() {
+            return Ok(true);
+        }
+        let Some(worktree) = worktree else {
+            return Ok(false);
+        };
+        match fs::read(worktree.join(".gitattributes")) {
+            Ok(bytes) => Ok(bytes.windows(10).any(|w| w == b"filter=lfs")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
