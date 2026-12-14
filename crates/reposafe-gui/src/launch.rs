@@ -101,7 +101,8 @@ fn check_folder(folder: &Path) -> Result<(), String> {
 pub fn open_folder(folder: &Path, env: &Env) -> Result<Launch, String> {
     check_folder(folder)?;
     let (name, args): (&str, Vec<OsString>) = if cfg!(target_os = "macos") {
-        ("open", vec![folder.into()])
+        // `-R` reveals the folder in Finder. Plain `open` would run a bundle such as `x.app`.
+        ("open", vec!["-R".into(), folder.into()])
     } else if cfg!(windows) {
         // Explorer splits its command line on commas, so pass the folder as its working
         // directory instead.
@@ -344,6 +345,16 @@ mod tests {
         assert!(launches[1].new_console);
         env.comspec = Some(cmd.clone().into());
         assert_eq!(terminals(&folder, &env).unwrap()[1].program, cmd);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reveals_the_folder_so_a_bundle_never_runs() {
+        let base = tempfile::tempdir().unwrap();
+        let app = base.path().join("x.app");
+        fs::create_dir(&app).unwrap();
+        let launch = open_folder(&app, &Env::current()).unwrap();
+        assert_eq!(launch.args, [OsString::from("-R"), app.into_os_string()]);
     }
 
     #[test]
