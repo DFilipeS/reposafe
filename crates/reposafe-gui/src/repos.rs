@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use reposafe_core::{
-    Acknowledgement, FindingKind, Level, RepoReport, ScanEvent, ScanTally, WalkError,
+    Acknowledgement, Finding, FindingKind, Level, RepoReport, ScanEvent, ScanTally, WalkError,
     append_acknowledgement, apply_acknowledgements,
 };
 
@@ -83,6 +83,8 @@ pub struct RepoList {
     rows: Vec<usize>,
     generation: u64,
     rescanning: BTreeSet<PathBuf>,
+    /// Each repo's linked worktrees as the last full scan saw them.
+    scanned_worktrees: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl RepoList {
@@ -102,6 +104,7 @@ impl RepoList {
             rows: Vec::new(),
             generation: 0,
             rescanning: BTreeSet::new(),
+            scanned_worktrees: HashMap::new(),
         }
     }
 
@@ -119,6 +122,7 @@ impl RepoList {
         self.state = ScanState::Running;
         self.rows.clear();
         self.rescanning.clear();
+        self.scanned_worktrees.clear();
         self.generation += 1;
     }
 
@@ -126,7 +130,11 @@ impl RepoList {
         self.tally.record(&event);
         match event {
             ScanEvent::Found(_) => self.found += 1,
-            ScanEvent::Checked(report) => self.replace(report),
+            ScanEvent::Checked(report) => {
+                self.scanned_worktrees
+                    .insert(report.path.clone(), report.worktrees.clone());
+                self.replace(report);
+            }
             ScanEvent::WalkError(error) => {
                 tracing::warn!(message = %error.message, "couldn't read a folder");
                 self.walk_errors.push(error);
@@ -160,11 +168,27 @@ impl RepoList {
         self.rescanning.contains(path)
     }
 
-    /// Puts a rescan's report in place.
-    pub fn finish_rescan(&mut self, report: RepoReport) {
+    /// Puts a rescan's report in place. A repo whose linked worktrees differ from the last
+    /// full scan has worktrees no one checked, so it needs a full scan before it counts as safe.
+    pub fn finish_rescan(&mut self, mut report: RepoReport) {
         if !self.rescanning.remove(&report.path) {
             tracing::debug!(repo = %report.path.display(), "dropping a rescan from an old scan");
             return;
+        }
+        let scanned = self.scanned_worktrees.get(&report.path);
+        if scanned.is_some_and(|before| *before != report.worktrees) {
+            tracing::warn!(repo = %report.path.display(), "worktrees changed since the scan");
+            report.findings.insert(
+                0,
+                Finding::new(
+                    FindingKind::Unreadable,
+                    Level::NotVerified,
+                    "This repo's linked worktrees changed since the last full scan, so the new \
+                     ones weren't checked. Run a full scan.",
+                )
+                .evidence("git worktree list --porcelain"),
+            );
+            report.verdict = report.verdict.max(Level::NotVerified);
         }
         self.replace(report);
     }
@@ -382,7 +406,7 @@ impl RepoList {
 
 #[cfg(test)]
 mod tests {
-    use reposafe_core::{Finding, RepoKind, RepoLocation};
+    use reposafe_core::{RepoKind, RepoLocation};
 
     use super::*;
 
@@ -654,6 +678,38 @@ mod tests {
             list.overall(),
             Overall::Safe,
             "a new scan drops old rescans"
+        );
+    }
+
+    #[test]
+    fn a_rescan_that_finds_other_worktrees_asks_for_a_full_scan() {
+        let with_worktrees = |worktrees: &[&str]| {
+            let mut r = report("/a", None, &[]);
+            r.worktrees = worktrees.iter().map(PathBuf::from).collect();
+            r
+        };
+        let mut list = RepoList::new(Vec::new());
+        list.start_scan();
+        list.apply(ScanEvent::Checked(with_worktrees(&["/a-fix"])));
+        list.finish_scan();
+
+        list.start_rescan(Path::new("/a"));
+        list.finish_rescan(with_worktrees(&["/a-fix"]));
+        assert_eq!(list.report(Path::new("/a")).unwrap().verdict, Level::Safe);
+
+        list.start_rescan(Path::new("/a"));
+        list.finish_rescan(with_worktrees(&["/a-fix", "/a-new"]));
+        let row = list.report(Path::new("/a")).unwrap();
+        assert_eq!(row.verdict, Level::NotVerified);
+        assert!(row.findings[0].message.contains("full scan"), "{row:?}");
+        assert_eq!(list.overall(), Overall::NotVerified);
+
+        list.start_rescan(Path::new("/a"));
+        list.finish_rescan(with_worktrees(&["/a-fix", "/a-new"]));
+        assert_eq!(
+            list.report(Path::new("/a")).unwrap().verdict,
+            Level::NotVerified,
+            "still compared with the last full scan"
         );
     }
 

@@ -54,6 +54,18 @@ async fn scanned(cx: &mut TestAppContext, window: WindowHandle<Root>, app: &Enti
     .await;
 }
 
+fn status(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find("status")
+            .label()
+            .map(|l| l.to_string())
+            .unwrap()
+    })
+    .unwrap()
+}
+
 fn first_path(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> PathBuf {
     app.read_with(cx, |app, cx| app.repos(cx).row(0).unwrap().path.clone())
 }
@@ -71,18 +83,6 @@ fn until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
         assert!(start.elapsed() < limit, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn status(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .find("status")
-            .label()
-            .map(|l| l.to_string())
-            .unwrap()
-    })
-    .unwrap()
 }
 
 #[gpui_kit::test]
@@ -202,36 +202,6 @@ async fn an_unreadable_root_is_never_shown_as_safe(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_config_that_did_not_load_blocks_acknowledging(cx: &mut TestAppContext) {
-    let fx = Fixture::new();
-    let dirty = fx.repo("dirty");
-    write(&dirty, "notes.txt", "only here\n");
-    let missing = fx.remotes.join("missing.toml");
-    let (window, app) = open(
-        cx,
-        Startup {
-            config: Some(missing.clone()),
-            roots: vec![fx.scan_root.clone()],
-            ..Startup::default()
-        },
-    );
-    scanned(cx, window, &app).await;
-    let repo = first_path(&app, cx);
-    let err = app
-        .update(cx, |app, cx| {
-            app.acknowledge(&repo, FindingKind::Untracked, "fine", cx)
-        })
-        .unwrap_err();
-    assert!(err.contains("missing.toml"), "{err}");
-    assert!(!missing.exists());
-    app.read_with(cx, |app, cx| {
-        assert_eq!(app.repos(cx).report(&repo).unwrap().verdict, Level::AtRisk);
-        assert!(app.errors().iter().any(|e| e.contains("missing.toml")));
-        assert!(app.config_file().is_err());
-    });
-}
-
-#[gpui_kit::test]
 async fn the_selected_repo_stays_selected_when_the_table_is_sorted(cx: &mut TestAppContext) {
     let fx = Fixture::new();
     let dirty = fx.repo("a-dirty");
@@ -269,38 +239,33 @@ async fn the_selected_repo_stays_selected_when_the_table_is_sorted(cx: &mut Test
 }
 
 #[gpui_kit::test]
-async fn cancel_ends_the_scans_server_calls(cx: &mut TestAppContext) {
-    let hang = Hang::new();
+async fn a_config_that_did_not_load_blocks_acknowledging(cx: &mut TestAppContext) {
     let fx = Fixture::new();
-    let repo = fx.repo("app");
-    git(
-        &repo,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{}app.git", hang.base),
-        ],
-    );
-    let config = fx.remotes.join("config.toml");
-    std::fs::write(&config, "[network]\ntimeout_secs = 120\n").unwrap();
-    let (window, _app) = open(
+    let dirty = fx.repo("dirty");
+    write(&dirty, "notes.txt", "only here\n");
+    let missing = fx.remotes.join("missing.toml");
+    let (window, app) = open(
         cx,
         Startup {
-            config: Some(config),
+            config: Some(missing.clone()),
             roots: vec![fx.scan_root.clone()],
             ..Startup::default()
         },
     );
-    until(Duration::from_secs(60), "ls-remote never started", || {
-        hang.open_now() > 0
+    scanned(cx, window, &app).await;
+    let repo = first_path(&app, cx);
+    let err = app
+        .update(cx, |app, cx| {
+            app.acknowledge(&repo, FindingKind::Untracked, "fine", cx)
+        })
+        .unwrap_err();
+    assert!(err.contains("missing.toml"), "{err}");
+    assert!(!missing.exists());
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.repos(cx).report(&repo).unwrap().verdict, Level::AtRisk);
+        assert!(app.errors().iter().any(|e| e.contains("missing.toml")));
+        assert!(app.config_file().is_err());
     });
-    step(cx, window, |window, cx| window.click("cancel-scan", cx));
-    until(
-        Duration::from_secs(10),
-        "ls-remote kept running after Cancel",
-        || hang.open_now() == 0,
-    );
 }
 
 #[gpui_kit::test]
@@ -333,4 +298,71 @@ async fn the_answer_waits_while_a_repo_is_checked_again(cx: &mut TestAppContext)
     .unwrap();
     scanned(cx, window, &app).await;
     assert_eq!(status(cx, window), before);
+}
+
+#[gpui_kit::test]
+async fn a_rescan_after_a_new_worktree_asks_for_a_full_scan(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(empty_config(&fx)),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    scanned(cx, window, &app).await;
+    let elsewhere = fx.remotes.join("app-wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    let path = first_path(&app, cx);
+    app.update(cx, |app, cx| app.rescan(path.clone(), cx));
+    scanned(cx, window, &app).await;
+    let report = app.read_with(cx, |app, cx| app.repos(cx).report(&path).unwrap().clone());
+    assert_eq!(report.verdict, Level::NotVerified, "{report:?}");
+    assert!(report.findings[0].message.contains("full scan"));
+}
+
+#[gpui_kit::test]
+async fn cancel_ends_the_scans_server_calls(cx: &mut TestAppContext) {
+    let hang = Hang::new();
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}app.git", hang.base),
+        ],
+    );
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "[network]\ntimeout_secs = 120\n").unwrap();
+    let (window, _app) = open(
+        cx,
+        Startup {
+            config: Some(config),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    until(Duration::from_secs(60), "ls-remote never started", || {
+        hang.open_now() > 0
+    });
+    step(cx, window, |window, cx| window.click("cancel-scan", cx));
+    until(
+        Duration::from_secs(10),
+        "ls-remote kept running after Cancel",
+        || hang.open_now() == 0,
+    );
 }
