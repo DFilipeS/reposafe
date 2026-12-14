@@ -307,3 +307,46 @@ fn nested_repo_on_another_filesystem_stays_in_the_parents_untracked_files() {
         ]
     );
 }
+
+#[test]
+fn repos_inside_a_worktree_inside_a_bare_repo_are_scanned() {
+    let fx = Fixture::new();
+    let source = fx.repo("source");
+    let bare = fx.scan_root.join("app.git");
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&source).unwrap();
+    git(
+        &bare,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+    );
+    git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
+    git(&bare, &["worktree", "add", "-q", "--detach", "./wt"]);
+    let worktree = bare.join("wt");
+    let sub = worktree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["commit", "-q", "--allow-empty", "-m", "private"]);
+
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (bare, RepoKind::Bare, vec![]),
+            (worktree, RepoKind::GitFile, vec![]),
+            (sub, RepoKind::WorkTree, vec![FindingKind::NoRemote]),
+        ]
+    );
+}

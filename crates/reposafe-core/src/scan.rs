@@ -9,7 +9,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use crate::check::{CheckOptions, check_repo_with, related_repos};
 use crate::git::Git;
 use crate::model::{RepoLocation, ScanEvent};
-use crate::walk::{WalkOptions, walk};
+use crate::walk::{WalkOptions, walk, walk_reaches};
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
@@ -66,8 +66,9 @@ impl Queue {
 /// Starts a scan in the background and returns its events as they happen.
 ///
 /// Each repo is checked as soon as the walk finds it. Linked worktrees and main repos of
-/// worktrees found this way are checked too. One outside the roots is walked like a root, so
-/// repos nested in it are found. The channel closes when the walk and every check have finished.
+/// worktrees found this way are checked too. One the walk doesn't pass through, such as one
+/// outside the roots or inside a bare repo, is walked like a root, so repos nested in it are
+/// found. The channel closes when the walk and every check have finished.
 pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     let workers = match options.workers {
         0 => thread::available_parallelism().map_or(4, |n| n.get()),
@@ -94,9 +95,8 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                 let (related, problem) = related_repos(&git, &location);
                 for related in related {
                     let root = related.path.clone();
-                    let outside = !options.roots.iter().any(|r| root.starts_with(r));
                     // Walked before this repo counts as checked, so the queue can't close early.
-                    if queue.push(related) && outside {
+                    if queue.push(related) && !walk_reaches(&options.roots, &options.walk, &root) {
                         walk_into(&queue, std::slice::from_ref(&root), &options.walk);
                     }
                 }

@@ -173,6 +173,45 @@ pub fn walk(
     });
 }
 
+/// Whether a walk of `roots` passes through `path`, judged from the folders above it rather than
+/// by path prefix: the walk doesn't enter bare repos, `.git` folders, system folders or, without
+/// `cross_filesystems`, other filesystems. Costs a few stats, so use it only for repos found
+/// another way, such as linked worktrees.
+pub(crate) fn walk_reaches(roots: &[PathBuf], options: &WalkOptions, path: &Path) -> bool {
+    roots.iter().any(|root| {
+        if !path.starts_with(root) {
+            return false;
+        }
+        let root_device = if options.cross_filesystems {
+            None
+        } else {
+            match device_num(root) {
+                Ok(device) => Some(device),
+                Err(_) => return false,
+            }
+        };
+        let below_root = path
+            .ancestors()
+            .take_while(|a| a.starts_with(root) && *a != root.as_path());
+        for folder in below_root {
+            if options
+                .skip_paths
+                .iter()
+                .any(|skip| same_path(skip, folder))
+                || root_device.is_some_and(|d| device_num(folder).map_or(true, |n| n != d))
+            {
+                return false;
+            }
+        }
+        // The walk reports a bare repo or `.git` folder and doesn't look inside, root included.
+        !path
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(root))
+            .any(|a| a.file_name().is_some_and(|n| n == ".git") || is_bare_repo(a))
+    })
+}
+
 /// The filesystem `path` is on, compared the way the walk compares it to stay on one.
 #[cfg(unix)]
 pub(crate) fn device_num(path: &Path) -> std::io::Result<u64> {
