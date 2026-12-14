@@ -119,7 +119,12 @@ fn json_report_shape() {
 fn dubious_ownership_is_at_risk_with_gits_full_message() {
     let fx = Fixture::new();
     let repo = fx.repo("theirs");
+    // CI images may trust every folder with `safe.directory = *` in system or global config.
+    let empty_config = fx.remotes.join("empty.gitconfig");
+    fs::write(&empty_config, "").unwrap();
     let out = reposafe(&["--json", fx.scan_root.to_str().unwrap()])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &empty_config)
         .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
         .output()
         .unwrap();
