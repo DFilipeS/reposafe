@@ -68,7 +68,7 @@ impl WalkOptions {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
     } else {
