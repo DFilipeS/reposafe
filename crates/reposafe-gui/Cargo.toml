@@ -20,3 +20,13 @@ out-dir = "../../target/packager"
 binaries-dir = "../../target/release"
 binaries = [{ path = "reposafe-gui", main = true }]
 before-packaging-command = "cargo build --release --locked -p reposafe-gui"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+reposafe-core = { version = "0.1.0", path = "../reposafe-core" }
+tracing = "0.1.44"
+
+[dev-dependencies]
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+reposafe-core = { path = "../reposafe-core", features = ["fixture"] }
+tempfile = "3.27.0"
