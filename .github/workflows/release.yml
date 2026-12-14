@@ -1,0 +1,222 @@
+name: Release
+
+# A pushed `v*` tag builds everything and creates a draft GitHub Release for the owner to
+# publish by hand. A manual run builds the same things, uploads them as workflow artifacts and
+# creates no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Read the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version found in the workspace Cargo.toml"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the workspace version $version (expected v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  cli:
+    name: CLI ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            exe: .exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            exe: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            exe: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.target }}
+      - name: Install the musl C toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p reposafe --target ${{ matrix.target }}
+      - name: Archive
+        run: |
+          name="reposafe-$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/reposafe${{ matrix.exe }}" README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+          ls -l
+      - name: Run the binary from the archive
+        run: |
+          name="reposafe-$VERSION-${{ matrix.target }}"
+          mkdir check
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z x "dist/$name.zip" -ocheck > /dev/null
+          else
+            tar -xzf "dist/$name.tar.gz" -C check
+          fi
+          ls -l "check/$name"
+          out=$("check/$name/reposafe${{ matrix.exe }}" --version)
+          echo "$out"
+          [ "$out" = "reposafe $VERSION" ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  gui:
+    name: GUI ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            format: nsis
+            built: "*.exe"
+            asset: setup.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            format: dmg
+            built: "*.dmg"
+            asset: dmg
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            format: appimage
+            built: "*.AppImage"
+            asset: AppImage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # The libraries GPUI links against, from the install script in the Zed repository
+      # (script/linux), without the ones only Zed itself needs.
+      - name: Install the GPUI build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libasound2-dev libfontconfig-dev libglib2.0-dev \
+            libssl-dev libva-dev libvulkan1 libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libzstd-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cargo-packager
+        run: command -v cargo-packager || cargo install cargo-packager --locked --version 0.11.8
+      # cargo-packager downloads AppRun with mode 764 and appimagetool refuses to pack a file that
+      # others can't execute, so put a checked copy in its cache first.
+      - name: Seed the AppImage cache
+        if: runner.os == 'Linux'
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $dir/AppRun-x86_64" | sha256sum -c -
+          chmod 755 "$dir/AppRun-x86_64"
+      - name: Package
+        working-directory: crates/reposafe-gui
+        run: cargo packager --release --formats ${{ matrix.format }}
+      - name: Name the installer
+        run: |
+          shopt -s nullglob
+          built=(target/packager/${{ matrix.built }})
+          if [ ${#built[@]} -ne 1 ]; then
+            echo "::error::Expected one ${{ matrix.built }} in target/packager, found ${#built[@]}: ${built[*]}"
+            ls -l target/packager
+            exit 1
+          fi
+          mkdir dist
+          cp "${built[0]}" "dist/reposafe-gui-$VERSION-${{ matrix.target }}.${{ matrix.asset }}"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums and draft release
+    needs: [prepare, cli, gui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          LC_ALL=C sha256sum -- $(ls | LC_ALL=C sort) > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Create the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
