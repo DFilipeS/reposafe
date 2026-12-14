@@ -6,6 +6,7 @@ mod config;
 pub mod fixture;
 pub mod git;
 pub mod model;
+mod refs;
 pub mod scan;
 pub mod walk;
 

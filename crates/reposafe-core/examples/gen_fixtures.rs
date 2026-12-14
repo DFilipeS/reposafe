@@ -1,5 +1,5 @@
 //! Generates a tree of fixture repos for timing scans: `gen_fixtures <dir> <count>`.
-//! Repos go in `<dir>/scan`; their shared remote goes in `<dir>/remotes`. Every tenth repo has
+//! Repos go in `<dir>/scan` and share a remote URL that is never contacted. Every tenth repo has
 //! an uncommitted change, so the scan exercises findings too.
 
 use std::path::PathBuf;
@@ -13,10 +13,7 @@ fn main() {
     let count: usize = args.next().map_or(200, |n| n.parse().expect("count"));
     let start = Instant::now();
 
-    let remote = dir.join("remotes").join("origin.git");
-    std::fs::create_dir_all(&remote).unwrap();
-    git(&remote, &["init", "-q", "--bare"]);
-    let remote = remote.to_str().unwrap();
+    let remote = "https://example.invalid/origin.git";
 
     for i in 0..count {
         let repo = dir

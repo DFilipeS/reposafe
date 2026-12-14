@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
+use crate::refs::{RefCheck, Refs, unpushed_findings};
 
 /// Runs every check on one repo. Never fails: problems become findings.
 pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
@@ -22,6 +23,7 @@ fn run_checks(
     let config = RepoConfig::read(git, path)?;
     let no_repo_filters = config.untrusted_filter_overrides();
 
+    let detached_head;
     if location.kind != RepoKind::Bare {
         let out = git.run(
             path,
@@ -42,10 +44,20 @@ fn run_checks(
         }
         status.untracked.retain(|p| !is_nested_repo(path, p));
         branch = status.branch.clone();
+        detached_head = status.detached_head();
         findings.extend(status.findings());
+    } else {
+        detached_head = bare_detached_head(path);
     }
 
-    if config.remotes().is_empty() {
+    if !config.remotes().is_empty() {
+        let refs = Refs::read(git, path)?;
+        let check = RefCheck {
+            detached_head: detached_head.as_deref(),
+            shared_refs: true,
+        };
+        findings.extend(unpushed_findings(git, path, &refs, check)?);
+    } else {
         findings.push(
             Finding::new(
                 FindingKind::NoRemote,
@@ -57,6 +69,13 @@ fn run_checks(
     }
 
     Ok((branch, findings))
+}
+
+/// A bare repo's HEAD names a branch, unless it was detached on purpose.
+fn bare_detached_head(path: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(path.join("HEAD")).ok()?;
+    let head = head.trim();
+    (!head.starts_with("ref:") && !head.is_empty()).then(|| head.to_string())
 }
 
 fn unreadable(err: &GitError) -> Finding {
@@ -79,6 +98,8 @@ fn is_nested_repo(repo: &Path, untracked: &str) -> bool {
 #[derive(Debug, Default)]
 struct Status {
     branch: Option<String>,
+    /// The commit HEAD points at, or `None` before the first commit.
+    head: Option<String>,
     staged: Vec<String>,
     unstaged: Vec<String>,
     conflicted: Vec<String>,
@@ -98,7 +119,9 @@ impl Status {
             let (tag, rest) = record.split_once(' ').unwrap_or((&record, ""));
             match tag {
                 "#" => {
-                    if let Some(head) = rest.strip_prefix("branch.head ") {
+                    if let Some(oid) = rest.strip_prefix("branch.oid ") {
+                        status.head = (oid != "(initial)").then(|| oid.to_string());
+                    } else if let Some(head) = rest.strip_prefix("branch.head ") {
                         status.branch = (head != "(detached)").then(|| head.to_string());
                     } else if let Some(n) = rest.strip_prefix("stash ") {
                         status.stashes = n.trim().parse().unwrap_or(0);
@@ -137,6 +160,10 @@ impl Status {
             }
         }
         status
+    }
+
+    fn detached_head(&self) -> Option<String> {
+        self.branch.is_none().then(|| self.head.clone()).flatten()
     }
 
     fn findings(&self) -> Vec<Finding> {

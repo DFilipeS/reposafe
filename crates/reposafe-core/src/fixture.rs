@@ -7,8 +7,19 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+/// Remotes in fixture repos use this URL so reposafe sees a server, not a folder on the same disk.
+/// [`git`] rewrites it to the local bare repo, so pushes still work offline.
+pub const FIXTURE_URL: &str = "https://fixture.invalid/";
+
+/// The URL a fixture repo uses for the bare repo at `path`.
+pub fn fixture_url(path: &Path) -> String {
+    let path = path.to_str().unwrap().replace('\\', "/");
+    format!("{FIXTURE_URL}{}", path.trim_start_matches('/'))
+}
+
 /// Runs `git` for building fixtures and panics if it fails. Not for scanning: this one writes.
 pub fn git(dir: &Path, args: &[&str]) -> String {
+    let rewrite = format!("url.file:///.insteadOf={FIXTURE_URL}");
     let output = Command::new("git")
         .args([
             "-c",
@@ -23,6 +34,8 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "init.defaultBranch=main",
             "-c",
             "core.autocrlf=false",
+            "-c",
+            &rewrite,
         ])
         .args(args)
         .current_dir(dir)
@@ -98,10 +111,7 @@ impl Fixture {
             &self.remotes,
             &["init", "-q", "--bare", remote.to_str().unwrap()],
         );
-        git(
-            &path,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        git(&path, &["remote", "add", "origin", &fixture_url(&remote)]);
         git(&path, &["push", "-q", "-u", "origin", "main"]);
         path
     }

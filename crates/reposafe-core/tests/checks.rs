@@ -213,6 +213,161 @@ fn folder_with_empty_git_dir_is_unreadable_and_not_its_parent() {
     assert_eq!(kinds(&report), vec![FindingKind::Unreadable]);
 }
 
+fn commit(repo: &Path, file: &str) {
+    write(repo, file, file);
+    git(repo, &["add", file]);
+    git(repo, &["commit", "-q", "-m", file]);
+}
+
+fn findings_of(report: &reposafe_core::RepoReport, kind: FindingKind) -> Vec<&Finding> {
+    report.findings.iter().filter(|f| f.kind == kind).collect()
+}
+
+#[test]
+fn pushed_clean_repo_needs_three_git_calls() {
+    let fx = Fixture::new();
+    let repo = fx.repo("calls");
+    git(&repo, &["tag", "v1"]);
+    git(&repo, &["push", "-q", "origin", "v1"]);
+    let git = Git::detect().unwrap();
+    let before = git.calls();
+    let report = check_repo(
+        &git,
+        RepoLocation {
+            path: repo,
+            kind: RepoKind::WorkTree,
+        },
+    );
+    assert_eq!(report.findings, vec![]);
+    assert_eq!(git.calls() - before, 3);
+}
+
+#[test]
+fn unpushed_commits_are_reported_per_branch() {
+    let fx = Fixture::new();
+    let repo = fx.repo("branches");
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    commit(&repo, "f1.txt");
+    commit(&repo, "f2.txt");
+    git(&repo, &["checkout", "-q", "main"]);
+    commit(&repo, "m1.txt");
+    git(&repo, &["branch", "merged-elsewhere", "HEAD~1"]);
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let found = findings_of(&report, FindingKind::UnpushedCommits);
+    assert_eq!(found.len(), 2, "{:#?}", report.findings);
+    assert_eq!(
+        found[0].message,
+        "2 commits on branch feature that no remote has"
+    );
+    assert_eq!(found[0].details, vec!["feature"]);
+    assert_eq!(
+        found[0].evidence.as_deref(),
+        Some("git log --oneline feature --not --remotes")
+    );
+    assert_eq!(
+        found[1].message,
+        "1 commit on branch main that no remote has"
+    );
+    assert_eq!(found[0].level, Level::AtRisk);
+    assert_eq!(report.verdict, Level::AtRisk);
+}
+
+#[test]
+fn a_branch_counts_as_pushed_when_any_remote_ref_contains_it() {
+    let fx = Fixture::new();
+    let repo = fx.repo("renamed-push");
+    git(&repo, &["checkout", "-q", "-b", "local-name"]);
+    commit(&repo, "a.txt");
+    git(&repo, &["push", "-q", "origin", "local-name:other-name"]);
+    git(&repo, &["checkout", "-q", "-b", "behind", "HEAD~1"]);
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
+
+#[test]
+fn tags_on_commits_no_remote_has_are_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("tags");
+    git(&repo, &["tag", "pushed-commit"]);
+    git(&repo, &["checkout", "-q", "-b", "gone"]);
+    commit(&repo, "a.txt");
+    git(&repo, &["tag", "-a", "-m", "release", "v2"]);
+    commit(&repo, "b.txt");
+    git(&repo, &["tag", "v3"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-q", "-D", "gone"]);
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::UnpushedTags);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(f.message, "2 tags on commits no remote has");
+    assert_eq!(f.details, vec!["v2 (1 commit)", "v3 (2 commits)"]);
+    assert_eq!(
+        f.evidence.as_deref(),
+        Some("git log --oneline --tags --not --remotes")
+    );
+    assert_eq!(kinds(&report), vec![FindingKind::UnpushedTags]);
+}
+
+#[test]
+fn detached_head_with_commits_on_no_branch_is_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("detached");
+    git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+
+    commit(&repo, "a.txt");
+    commit(&repo, "b.txt");
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::DetachedHead);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(f.message, "Detached HEAD has 2 commits on no branch");
+    assert_eq!(
+        f.evidence.as_deref(),
+        Some("git log --oneline HEAD --not --remotes --branches")
+    );
+    assert_eq!(kinds(&report), vec![FindingKind::DetachedHead]);
+
+    git(&repo, &["branch", "saved"]);
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(kinds(&report), vec![FindingKind::UnpushedCommits]);
+}
+
+#[test]
+fn bare_repo_gets_commit_checks() {
+    let fx = Fixture::new();
+    let repo = fx.repo("source");
+    commit(&repo, "a.txt");
+    let bare = fx.scan_root.join("backup.git");
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/app.git",
+        ],
+    );
+    git(&bare, &["update-ref", "refs/remotes/origin/main", "main~1"]);
+    git(&bare, &["tag", "v1", "main~1"]);
+    let report = check(&bare, RepoKind::Bare);
+    assert_eq!(kinds(&report), vec![FindingKind::UnpushedCommits]);
+    assert_eq!(
+        report.findings[0].message,
+        "1 commit on branch main that no remote has"
+    );
+}
+
 /// Makes Git's cached stat data for `rel` stale, as copying or restoring a repo does.
 fn make_stat_stale(repo: &Path, rel: &str) {
     let file = fs::File::options()

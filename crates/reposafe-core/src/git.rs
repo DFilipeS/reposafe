@@ -1,7 +1,8 @@
 use std::ffi::OsStr;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,7 +91,7 @@ impl Git {
             version: GitVersion(0, 0, 0),
             calls: Arc::default(),
         };
-        let out = git.exec(None, ["version"])?;
+        let out = git.exec(None, ["version"], None)?;
         let text = String::from_utf8_lossy(&out).trim().to_string();
         let version = GitVersion::parse(&text).ok_or(GitError::UnknownVersion(text))?;
         if version < MIN_VERSION {
@@ -121,10 +122,29 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.exec(Some(repo), args)
+        self.exec(Some(repo), args, None)
     }
 
-    fn exec<I, S>(&self, repo: Option<&Path>, args: I) -> Result<Vec<u8>, GitError>
+    /// Like [`Git::run`], with `input` written to the command's stdin.
+    pub fn run_with_input<I, S>(
+        &self,
+        repo: &Path,
+        args: I,
+        input: &[u8],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.exec(Some(repo), args, Some(input))
+    }
+
+    fn exec<I, S>(
+        &self,
+        repo: Option<&Path>,
+        args: I,
+        input: Option<&[u8]>,
+    ) -> Result<Vec<u8>, GitError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -137,7 +157,13 @@ impl Git {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
-            .stdin(Stdio::null());
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for var in REPO_OVERRIDE_VARS {
             cmd.env_remove(var);
         }
@@ -156,8 +182,8 @@ impl Git {
             .join(" ");
         self.calls.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(repo = ?repo, args = %shown, "git");
-        let output = cmd.output().inspect_err(|err| {
-            tracing::error!(repo = ?repo, args = %shown, %err, "couldn't start git");
+        let output = spawn_and_wait(&mut cmd, input).inspect_err(|err| {
+            tracing::error!(repo = ?repo, args = %shown, %err, "couldn't run git");
         })?;
         if output.status.success() {
             return Ok(output.stdout);
@@ -169,6 +195,23 @@ impl Git {
             status: output.status.to_string(),
             stderr,
         })
+    }
+}
+
+/// Writes stdin on its own thread so a large output can't deadlock against a large input.
+fn spawn_and_wait(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+    let mut child = cmd.spawn()?;
+    let Some(input) = input else {
+        return child.wait_with_output();
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output()?;
+    match writer.join() {
+        // Git may exit before reading everything, such as on an error it reports itself.
+        Ok(Err(err)) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(err),
+        _ => Ok(output),
     }
 }
 
