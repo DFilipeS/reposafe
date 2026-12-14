@@ -53,6 +53,8 @@ pub enum Overall {
     Cancelled,
     /// The scan ended without checking these repos it found.
     Incomplete(Vec<PathBuf>),
+    /// Repos are being checked again, so the answer may still change.
+    Rescanning(usize),
     AtRisk,
     /// Something couldn't be checked: a repo is not verified or a folder couldn't be read.
     NotVerified,
@@ -80,6 +82,7 @@ pub struct RepoList {
     sort: Sort,
     rows: Vec<usize>,
     generation: u64,
+    rescanning: BTreeSet<PathBuf>,
 }
 
 impl RepoList {
@@ -98,6 +101,7 @@ impl RepoList {
             sort: Sort::default(),
             rows: Vec::new(),
             generation: 0,
+            rescanning: BTreeSet::new(),
         }
     }
 
@@ -114,6 +118,7 @@ impl RepoList {
         self.found = 0;
         self.state = ScanState::Running;
         self.rows.clear();
+        self.rescanning.clear();
         self.generation += 1;
     }
 
@@ -144,6 +149,24 @@ impl RepoList {
         if self.state == ScanState::Running {
             self.state = ScanState::Cancelled;
         }
+    }
+
+    /// Marks `path` as being checked again; the overall answer waits until it ends.
+    pub fn start_rescan(&mut self, path: &Path) {
+        self.rescanning.insert(path.to_path_buf());
+    }
+
+    pub fn is_rescanning(&self, path: &Path) -> bool {
+        self.rescanning.contains(path)
+    }
+
+    /// Puts a rescan's report in place.
+    pub fn finish_rescan(&mut self, report: RepoReport) {
+        if !self.rescanning.remove(&report.path) {
+            tracing::debug!(repo = %report.path.display(), "dropping a rescan from an old scan");
+            return;
+        }
+        self.replace(report);
     }
 
     /// Puts a fresh report for one repo in place of the old one, such as after a rescan.
@@ -203,6 +226,8 @@ impl RepoList {
                     (self.count(Level::Review), self.count(Level::Acknowledged));
                 if !unchecked.is_empty() {
                     Overall::Incomplete(unchecked)
+                } else if !self.rescanning.is_empty() {
+                    Overall::Rescanning(self.rescanning.len())
                 } else if self.count(Level::AtRisk) > 0 {
                     Overall::AtRisk
                 } else if self.count(Level::NotVerified) > 0 || !self.walk_errors.is_empty() {
@@ -598,6 +623,37 @@ mod tests {
                 review: 1,
                 acknowledged: 0
             }
+        );
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_answer_pending_until_it_ends() {
+        let mut list = scanned(vec![
+            report("/a", None, &[]),
+            report("/b", None, &[AT_RISK]),
+        ]);
+        list.start_rescan(Path::new("/b"));
+        assert_eq!(list.overall(), Overall::Rescanning(1));
+        list.start_rescan(Path::new("/a"));
+        assert_eq!(list.overall(), Overall::Rescanning(2));
+        assert!(list.is_rescanning(Path::new("/a")));
+        list.finish_rescan(report("/b", None, &[]));
+        assert_eq!(
+            list.overall(),
+            Overall::Rescanning(1),
+            "never all safe while a repo is still being checked"
+        );
+        list.finish_rescan(report("/a", None, &[]));
+        assert_eq!(list.overall(), Overall::Safe);
+        assert!(!list.is_rescanning(Path::new("/a")));
+
+        list.start_rescan(Path::new("/a"));
+        list.start_scan();
+        list.finish_scan();
+        assert_eq!(
+            list.overall(),
+            Overall::Safe,
+            "a new scan drops old rescans"
         );
     }
 

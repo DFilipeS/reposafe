@@ -48,7 +48,8 @@ fn paths(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> Vec<String> {
 async fn scanned(cx: &mut TestAppContext, window: WindowHandle<Root>, app: &Entity<ReposafeApp>) {
     let app = app.clone();
     cx.wait_for(window.into(), Duration::from_secs(60), move |_, cx| {
-        app.read(cx).repos(cx).state() == ScanState::Finished
+        let list = app.read(cx).repos(cx);
+        list.state() == ScanState::Finished && list.rows().all(|r| !list.is_rescanning(&r.path))
     })
     .await;
 }
@@ -70,6 +71,18 @@ fn until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
         assert!(start.elapsed() < limit, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn status(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find("status")
+            .label()
+            .map(|l| l.to_string())
+            .unwrap()
+    })
+    .unwrap()
 }
 
 #[gpui_kit::test]
@@ -288,4 +301,36 @@ async fn cancel_ends_the_scans_server_calls(cx: &mut TestAppContext) {
         "ls-remote kept running after Cancel",
         || hang.open_now() == 0,
     );
+}
+
+#[gpui_kit::test]
+async fn the_answer_waits_while_a_repo_is_checked_again(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.repo("app");
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(empty_config(&fx)),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    scanned(cx, window, &app).await;
+    let before = status(cx, window);
+    let repo = first_path(&app, cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |app, cx| app.rescan(repo, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("status")
+                .label()
+                .map(|l| l.to_string())
+                .as_deref(),
+            Some("Checking 1 repo again…")
+        );
+    })
+    .unwrap();
+    scanned(cx, window, &app).await;
+    assert_eq!(status(cx, window), before);
 }

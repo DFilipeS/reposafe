@@ -545,6 +545,7 @@ impl ReposafeApp {
         let check = self.check_options();
         let network = self.network_options();
         tracing::info!(repo = %path.display(), "rescanning");
+        self.update_list(cx, |list| list.start_rescan(&path));
         let key = path.clone();
         let task = cx.spawn(async move |this, cx| {
             let report = cx
@@ -556,7 +557,7 @@ impl ReposafeApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.rescans.remove(&path);
-                this.update_list(cx, |list| list.replace(report));
+                this.update_list(cx, |list| list.finish_rescan(report));
             });
         });
         self.rescans.insert(key, task);
@@ -898,6 +899,11 @@ impl ReposafeApp {
                 .chain(missing.iter().map(|p| display_path(p)))
                 .collect(),
             ),
+            Overall::Rescanning(n) => (
+                theme.info,
+                format!("Checking {} again…", count_of(n, "repo", "repos")),
+                vec!["The answer may change until the check ends.".into()],
+            ),
             Overall::AtRisk => (
                 theme.danger,
                 format!(
@@ -1040,7 +1046,7 @@ impl ReposafeApp {
         };
         let _ = window;
         let path = report.path.clone();
-        let rescanning = self.rescans.contains_key(&path);
+        let rescanning = self.repos(cx).is_rescanning(&path);
         let muted = cx.theme().muted_foreground;
         let actions = h_flex()
             .gap_2()
