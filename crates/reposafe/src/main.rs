@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::Parser;
 use reposafe_core::{
-    Git, Level, RepoReport, ScanEvent, ScanOptions, Settings, WalkError, apply_acknowledgements,
-    settings,
+    Git, Level, NetworkOptions, RepoReport, ScanEvent, ScanOptions, Settings, WalkError,
+    apply_acknowledgements, settings,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -48,6 +48,18 @@ struct Cli {
     /// built-in list (node_modules, target, dist, *.pyc, ...). Repeat for several patterns
     #[arg(long, value_name = "PATTERN")]
     rebuildable: Vec<String>,
+
+    /// Don't ask servers what they have; everything that depends on them is then not verified
+    #[arg(long)]
+    offline: bool,
+
+    /// Seconds to wait for each server
+    #[arg(long, value_name = "SECS", default_value_t = NetworkOptions::default().timeout.as_secs_f64())]
+    network_timeout: f64,
+
+    /// Servers to ask at once on the same host
+    #[arg(long, value_name = "N", default_value_t = NonZeroUsize::new(NetworkOptions::default().per_host_limit).unwrap())]
+    per_host_limit: NonZeroUsize,
 
     /// Repos to check at once [default: one per CPU]
     #[arg(short, long, value_name = "N")]
@@ -140,6 +152,15 @@ fn run(cli: &Cli) -> Result<u8, String> {
         ignored_files: settings
             .ignored_files_options()
             .extend_rebuildable(cli.rebuildable.iter().cloned()),
+
+        network: NetworkOptions {
+            offline: cli.offline,
+            timeout: Duration::try_from_secs_f64(cli.network_timeout)
+                .ok()
+                .filter(|t| !t.is_zero())
+                .ok_or("--network-timeout must be a positive number of seconds")?,
+            per_host_limit: cli.per_host_limit.get(),
+        },
     };
     let mut outcome = collect(reposafe_core::scan(git.clone(), options));
     let file = settings.file.as_deref().map(|f| f.display().to_string());
@@ -155,7 +176,14 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let code = exit_code(&outcome);
 
     if cli.json {
-        print_json(&git, &roots, settings.file.as_deref(), &outcome, code);
+        print_json(
+            &git,
+            &roots,
+            settings.file.as_deref(),
+            cli.offline,
+            &outcome,
+            code,
+        );
     } else {
         print_text(cli.all, &outcome).map_err(|e| e.to_string())?;
     }
@@ -332,6 +360,7 @@ fn print_json(
     git: &Git,
     roots: &[PathBuf],
     config_file: Option<&std::path::Path>,
+    offline: bool,
     outcome: &Outcome,
     code: u8,
 ) {
@@ -348,6 +377,7 @@ fn print_json(
         "roots": roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>(),
         "configFile": config_file.map(|f| f.to_string_lossy()),
         "warnings": outcome.warnings,
+        "offline": offline,
         "summary": {
             "repos": outcome.reports.len(),
             "atRisk": count(Level::AtRisk),

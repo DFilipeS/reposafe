@@ -623,3 +623,131 @@ fn finding_messages_line_up_when_kind_names_are_long() {
         .collect();
     assert_eq!(starts[0], starts[1], "{text}");
 }
+
+fn scan_code(args: &[&str], root: &Path) -> (i32, String) {
+    let mut all = args.to_vec();
+    all.push(root.to_str().unwrap());
+    let out = run(&all);
+    (out.status.code().unwrap(), stdout(&out))
+}
+
+#[test]
+fn online_results_and_their_exit_codes() {
+    let fx = Fixture::new();
+    let safe = fx.repo("safe/app");
+    let (code, text) = scan_code(&[], &fx.scan_root.join("safe"));
+    assert_eq!(code, 0, "{text}");
+
+    let (code, text) = scan_code(&["--offline"], &fx.scan_root.join("safe"));
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("offline"), "{text}");
+    let out = run(&["--offline", "--json", safe.to_str().unwrap()]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["offline"], true);
+    assert_eq!(report["repos"][0]["findings"][0]["kind"], "offline");
+
+    let behind = fx.repo("behind/app");
+    let colleague = fx.remotes.join("colleague");
+    git(
+        &fx.remotes,
+        &[
+            "clone",
+            "-q",
+            fx.remotes.join("behind_app.git").to_str().unwrap(),
+            colleague.to_str().unwrap(),
+        ],
+    );
+    write(&colleague, "theirs.txt", "x");
+    git(&colleague, &["add", "."]);
+    git(&colleague, &["commit", "-q", "-m", "theirs"]);
+    git(&colleague, &["push", "-q"]);
+    write(&behind, "mine.txt", "x");
+    git(&behind, &["add", "."]);
+    git(&behind, &["commit", "-q", "-m", "mine"]);
+    let (code, text) = scan_code(&[], &fx.scan_root.join("behind"));
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("serverCommitsMissing"), "{text}");
+
+    let gone = fx.repo("gone/app");
+    git(
+        &gone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &reposafe_core::fixture::refused_url(),
+        ],
+    );
+    let (code, text) = scan_code(&[], &fx.scan_root.join("gone"));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("Remote origin can't be reached"), "{text}");
+}
+
+#[test]
+fn network_flags_set_the_timeout_and_reject_zero() {
+    let fx = Fixture::new();
+    let repo = fx.repo("slow");
+    let hang = reposafe_core::fixture::Hang::new();
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}slow.git", hang.base),
+        ],
+    );
+    let start = std::time::Instant::now();
+    let (code, text) = scan_code(
+        &["--network-timeout", "1", "--per-host-limit", "1"],
+        &fx.scan_root,
+    );
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("timed out after 1s"), "{text}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+    for bad in [["--network-timeout", "0"], ["--per-host-limit", "0"]] {
+        assert_eq!(scan_code(&bad, &fx.scan_root).0, 3, "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_keeps_your_command_and_never_prompts() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let repo = fx.repo("over-ssh");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@example.invalid/x.git",
+        ],
+    );
+    let log = fx.remotes.join("ssh.log");
+    let fake = fx.remotes.join("my-ssh");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"args: $*\" >> '{0}'\necho \"prompt: $GIT_TERMINAL_PROMPT\" >> '{0}'\nexit 255\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = reposafe(&[fx.scan_root.to_str().unwrap()])
+        .env(
+            "GIT_SSH_COMMAND",
+            format!("{} -F /dev/null", fake.display()),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let log = fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("args: -F /dev/null -o BatchMode=yes") && log.contains("git@example.invalid"),
+        "{log}"
+    );
+    assert!(log.contains("prompt: 0"), "{log}");
+}
