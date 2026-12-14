@@ -1,6 +1,7 @@
 //! Generates a tree of fixture repos for timing scans: `gen_fixtures <dir> <count>`.
 //! Repos go in `<dir>/scan` and share a remote URL that is never contacted. Every tenth repo has
 //! an uncommitted change and every fifth an unpushed branch, so the scan exercises findings too.
+//! Each repo also has a gitignored `target` folder, so the walk's cost inside artifacts is timed.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,6 +25,11 @@ fn main() {
         git(&repo, &["init", "-q"]);
         for f in 0..20 {
             write(&repo, &format!("src/file{f}.txt"), &format!("{i} {f}\n"));
+        }
+        // Gitignored build output, which the walk searches for nested repos.
+        write(&repo, ".gitignore", "target/\n");
+        for c in 0..20 {
+            write(&repo, &format!("target/debug/build/c{c}/out/o"), "o");
         }
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "initial"]);
