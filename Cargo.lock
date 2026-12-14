@@ -409,6 +409,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "winapi-util",
+ "windows-sys",
 ]
 
 [[package]]

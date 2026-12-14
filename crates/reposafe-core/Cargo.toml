@@ -21,6 +21,13 @@ libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [features]
 # Builders for real Git repos in temp folders, for tests and benchmarks.

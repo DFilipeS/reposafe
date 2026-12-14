@@ -272,13 +272,28 @@ struct Call<'a> {
 /// Runs `cmd` and returns its output, or `None` after killing it when `timeout` passes first.
 ///
 /// Waits for stdout and stderr to close rather than for the process, because only reader
-/// threads can wait with a deadline. On a timeout the readers are left behind: on Windows a
-/// helper the call started can keep its pipes open after `git` itself is killed.
+/// threads can wait with a deadline. The kill reaches every process the call started, such as
+/// `git-remote-https` or `ssh`: on Unix the call's process group, on Windows its job object.
+/// Otherwise a helper waiting on a silent server would live on and keep the pipes open.
 fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        cmd,
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+    );
     let deadline = Instant::now() + timeout;
     let mut child = cmd.spawn()?;
+    // Dropped on return, which ends anything the call left running.
+    #[cfg(windows)]
+    let _job = match job::Job::start(&child) {
+        Ok(job) => job,
+        Err(err) => {
+            kill_tree(&mut child);
+            return Err(err);
+        }
+    };
     let (tx, rx) = crossbeam_channel::bounded(2);
     let read = |pipe: Option<Box<dyn std::io::Read + Send>>, is_stdout: bool| {
         let tx = tx.clone();
@@ -309,6 +324,7 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
     }))
 }
 
+/// Kills `git`. On Unix, also its process group; on Windows the job ends the rest when dropped.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
@@ -317,6 +333,109 @@ fn kill_tree(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    /// A job object holding a call and every process it starts. Closing it, on drop, ends them.
+    pub(super) struct Job(HANDLE);
+
+    impl Job {
+        /// Puts `child`, started with `CREATE_SUSPENDED`, in a new job and then lets it run, so
+        /// nothing it starts can escape the job. Without a job the child still runs, and a
+        /// helper may then outlive a timeout.
+        pub(super) fn start(child: &Child) -> io::Result<Option<Job>> {
+            let job = Job::assign(child)
+                .inspect_err(|err| {
+                    tracing::warn!(%err, "couldn't put git in a job; a helper may outlive a timeout")
+                })
+                .ok();
+            resume(child.id())?;
+            Ok(job)
+        }
+
+        fn assign(child: &Child) -> io::Result<Job> {
+            // SAFETY: plain Win32 calls on a handle this function owns and the child's handle,
+            // which outlives them.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Job(handle);
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if set == 0 || AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Resumes the threads of the suspended process `pid`: its main thread, the only one.
+    fn resume(pid: u32) -> io::Result<()> {
+        // SAFETY: plain Win32 calls; every handle opened here is closed here.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut resumed = false;
+            let mut more = Thread32First(snapshot, &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        resumed |= ResumeThread(thread) != u32::MAX;
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            if resumed {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "couldn't resume git (process {pid})"
+                )))
+            }
+        }
+    }
 }
 
 /// Writes stdin on its own thread so a large output can't deadlock against a large input.
