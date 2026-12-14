@@ -120,7 +120,7 @@ impl Fixture {
 }
 
 /// A Git smart-HTTP server on 127.0.0.1 for this process, serving bare repos by absolute path
-/// through `git http-backend`. URLs under `/private/` answer 401, like a server that wants a
+/// through `git http-backend`. URLs under `/needs-password/` answer 401, like a server that wants a
 /// password.
 pub struct Server {
     base: String,
@@ -157,7 +157,7 @@ impl Server {
 
     /// A URL for the bare repo at `path` that refuses every request with 401.
     pub fn private_url(&self, path: &Path) -> String {
-        format!("{}private/{}", self.base, url_path(path))
+        format!("{}needs-password/{}", self.base, url_path(path))
     }
 
     /// How many times a client asked for the refs of the repo at `path`, as `ls-remote` does once.
@@ -202,7 +202,7 @@ impl Server {
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let path = percent_decode(path);
         let mut stream = stream;
-        if path.starts_with("/private/") {
+        if path.starts_with("/needs-password/") {
             return stream.write_all(
                 b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
