@@ -98,3 +98,33 @@ fn main_repo_of_a_linked_worktree_is_scanned_and_reports_branches_once() {
         .collect();
     assert_eq!(branches, vec!["feature", "main"]);
 }
+
+#[test]
+fn repos_inside_a_linked_worktree_outside_the_roots_are_scanned() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let outside = fx.scan_root.parent().unwrap().join("elsewhere/wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            outside.to_str().unwrap(),
+        ],
+    );
+    let sub = outside.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["commit", "-q", "--allow-empty", "-m", "private"]);
+
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (outside, RepoKind::GitFile, vec![]),
+            (sub, RepoKind::WorkTree, vec![FindingKind::NoRemote]),
+            (repo, RepoKind::WorkTree, vec![]),
+        ]
+    );
+}

@@ -31,15 +31,17 @@ struct Queue {
 
 impl Queue {
     /// Queues a repo unless it was queued before, such as a worktree inside the scanned folders.
-    fn push(&self, location: RepoLocation) {
+    /// Returns whether it was new.
+    fn push(&self, location: RepoLocation) -> bool {
         if !self.seen.lock().unwrap().insert(location.path.clone()) {
-            return;
+            return false;
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _ = self.events.send(ScanEvent::Found(location.clone()));
         if let Some(repos) = self.repos.lock().unwrap().as_ref() {
             let _ = repos.send(location);
         }
+        true
     }
 
     fn checked_one(&self) {
@@ -64,8 +66,8 @@ impl Queue {
 /// Starts a scan in the background and returns its events as they happen.
 ///
 /// Each repo is checked as soon as the walk finds it. Linked worktrees and main repos of
-/// worktrees found this way are checked too, even outside the roots. The channel closes when
-/// the walk and every check have finished.
+/// worktrees found this way are checked too. One outside the roots is walked like a root, so
+/// repos nested in it are found. The channel closes when the walk and every check have finished.
 pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     let workers = match options.workers {
         0 => thread::available_parallelism().map_or(4, |n| n.get()),
@@ -81,14 +83,21 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
         walking: AtomicBool::new(true),
     });
 
+    let options = Arc::new(options);
     for _ in 0..workers {
         let repo_rx = repo_rx.clone();
         let queue = Arc::clone(&queue);
+        let options = Arc::clone(&options);
         let git = git.clone();
         thread::spawn(move || {
             for location in repo_rx {
                 for related in related_repos(&git, &location) {
-                    queue.push(related);
+                    let root = related.path.clone();
+                    let outside = !options.roots.iter().any(|r| root.starts_with(r));
+                    // Walked before this repo counts as checked, so the queue can't close early.
+                    if queue.push(related) && outside {
+                        walk_into(&queue, std::slice::from_ref(&root), &options.walk);
+                    }
                 }
                 let report = check_repo(&git, location);
                 let _ = queue.events.send(ScanEvent::Checked(report));
@@ -98,16 +107,22 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
     }
 
     thread::spawn(move || {
-        walk(
-            &options.roots,
-            &options.walk,
-            |location| queue.push(location),
-            |error| {
-                let _ = queue.events.send(ScanEvent::WalkError(error));
-            },
-        );
+        walk_into(&queue, &options.roots, &options.walk);
         queue.walk_finished();
     });
 
     event_rx
+}
+
+fn walk_into(queue: &Queue, roots: &[PathBuf], options: &WalkOptions) {
+    walk(
+        roots,
+        options,
+        |location| {
+            queue.push(location);
+        },
+        |error| {
+            let _ = queue.events.send(ScanEvent::WalkError(error));
+        },
+    );
 }
