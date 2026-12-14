@@ -446,3 +446,32 @@ fn submodule_checkout_on_another_filesystem_keeps_its_changes_on_the_parent() {
     );
     assert_eq!(reports[0].findings[0].details, vec!["sub"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn repos_whose_git_marker_is_a_symlink_keep_their_work_on_the_parent() {
+    let fx = Fixture::new();
+    let app = app_with_submodule(&fx);
+    let sub = app.join("sub");
+    std::fs::rename(sub.join(".git"), fx.remotes.join("metadata")).unwrap();
+    std::os::unix::fs::symlink(fx.remotes.join("metadata"), sub.join(".git")).unwrap();
+    write(&sub, "draft", "private\n");
+    let inner = app.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    git(&inner, &["commit", "-q", "--allow-empty", "-m", "private"]);
+    std::fs::rename(inner.join(".git"), fx.remotes.join("inner-metadata")).unwrap();
+    std::os::unix::fs::symlink(fx.remotes.join("inner-metadata"), inner.join(".git")).unwrap();
+
+    let reports = scan_one(&app);
+    assert_eq!(
+        summary(&reports),
+        vec![(
+            app,
+            RepoKind::WorkTree,
+            vec![FindingKind::Unstaged, FindingKind::Untracked]
+        )]
+    );
+    assert_eq!(reports[0].findings[0].details, vec!["sub"]);
+    assert_eq!(reports[0].findings[1].details, vec!["inner/"]);
+}

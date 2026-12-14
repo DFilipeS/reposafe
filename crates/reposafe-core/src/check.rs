@@ -688,9 +688,13 @@ fn is_nested_repo(repo: &Path, untracked: &str, walk: &WalkOptions) -> bool {
         .is_some_and(|dir| child_scanned(repo, &repo.join(dir), walk))
 }
 
-/// Whether the scan checks the repo at `dir` on its own: the walk must reach it.
+/// Whether the scan checks the repo at `dir` on its own: the walk must reach it, and find a real
+/// `.git` file or folder there, since it doesn't follow a symlinked one.
 fn child_scanned(repo: &Path, dir: &Path, walk: &WalkOptions) -> bool {
-    dir.join(".git").exists() && walk_reaches(&[repo.to_path_buf()], walk, dir)
+    dir.join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() || m.is_file())
+        && walk_reaches(&[repo.to_path_buf()], walk, dir)
 }
 
 #[derive(Debug, Default)]
