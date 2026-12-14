@@ -74,6 +74,26 @@ fn canonical(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Moves `temp` over `target`. On Windows the move fails with "access denied" while another
+/// program, such as a virus scanner, still has `target` open, so it is retried for a moment.
+fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+    let mut wait = std::time::Duration::from_millis(10);
+    loop {
+        match fs::rename(temp, target) {
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::PermissionDenied
+                    && wait <= std::time::Duration::from_secs(1) =>
+            {
+                tracing::debug!(file = %target.display(), %err, "file busy, retrying");
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Appends `entry` to the `[[acknowledge]]` list in `file`, creating the file if needed and
 /// keeping the user's comments and formatting. Refuses a file that doesn't parse as settings,
 /// and an entry that wouldn't read back as valid.
@@ -173,7 +193,7 @@ pub fn append_acknowledgement(file: &Path, entry: &Acknowledgement) -> Result<()
             Ok(meta) => fs::set_permissions(&temp, meta.permissions()),
             Err(_) => Ok(()),
         })
-        .and_then(|()| fs::rename(&temp, &target));
+        .and_then(|()| replace_file(&temp, &target));
     if let Err(err) = result {
         let _ = fs::remove_file(&temp);
         tracing::warn!(file = %target.display(), %err, "couldn't save the acknowledgement");
