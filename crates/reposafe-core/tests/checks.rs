@@ -1078,3 +1078,23 @@ fn lfs_rule_after_a_line_that_isnt_utf8_is_found() {
     let report = check(&repo, RepoKind::WorkTree);
     assert_eq!(kinds(&report), vec![FindingKind::Lfs]);
 }
+
+#[test]
+fn a_file_where_a_hidden_gitlink_was_is_a_change() {
+    let fx = Fixture::new();
+    let other = fx.repo("gitlink-target");
+    let repo = fx.repo("gitlink");
+    let oid = git(&other, &["rev-parse", "HEAD"]);
+    let info = format!("160000,{},sub", oid.trim());
+    git(&repo, &["update-index", "--add", "--cacheinfo", &info]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    git(&repo, &["push", "-q"]);
+    git(&repo, &["update-index", "--assume-unchanged", "sub"]);
+    write(&repo, "sub", "private\n");
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::HiddenChanges).details,
+        vec!["sub"]
+    );
+}

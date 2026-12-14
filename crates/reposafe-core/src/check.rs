@@ -276,8 +276,7 @@ fn hidden_changes(
         };
         let skip_worktree = tag == b"S";
         let hidden = skip_worktree || tag.iter().all(u8::is_ascii_lowercase);
-        // Submodules report their own changes.
-        if !hidden || stage != b"0" || mode == b"160000" {
+        if !hidden || stage != b"0" {
             continue;
         }
         let name = || String::from_utf8_lossy(file).into_owned();
@@ -297,6 +296,14 @@ fn hidden_changes(
                 continue;
             }
         };
+        // A submodule folder reports its own changes; anything else where a gitlink is recorded
+        // replaced it.
+        if mode == b"160000" {
+            if !meta.is_dir() {
+                changed.push(name());
+            }
+            continue;
+        }
         if mode == b"120000" && symlinks {
             match (meta.file_type().is_symlink(), link_target(&full)) {
                 (true, Ok(target)) => links.push((file, oid, target)),
