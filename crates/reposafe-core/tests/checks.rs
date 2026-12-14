@@ -1213,3 +1213,40 @@ fn legacy_grafts_cant_hide_unpushed_commits() {
     );
     assert_eq!(found[1].level, Level::AtRisk);
 }
+
+#[test]
+fn work_left_by_a_deleted_worktree_is_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("dropped");
+    let committed = fx.remotes.join("drop");
+    let staged = fx.remotes.join("drop-staged");
+    for wt in [&committed, &staged] {
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+    }
+    write(&committed, "README.md", "private\n");
+    git(&committed, &["commit", "-q", "-am", "private"]);
+    write(&staged, "new.txt", "staged\n");
+    git(&staged, &["add", "new.txt"]);
+    fs::remove_dir_all(&committed).unwrap();
+    fs::remove_dir_all(&staged).unwrap();
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let head = finding(&report, FindingKind::DetachedHead);
+    assert_eq!(head.level, Level::AtRisk);
+    assert_eq!(
+        head.message,
+        "Deleted worktree drop has 1 commit on no branch"
+    );
+    let index = finding(&report, FindingKind::Staged);
+    assert_eq!(
+        index.message,
+        "Deleted worktree drop-staged has staged changes in its index"
+    );
+    assert_eq!(
+        kinds(&report),
+        vec![FindingKind::Staged, FindingKind::DetachedHead]
+    );
+}

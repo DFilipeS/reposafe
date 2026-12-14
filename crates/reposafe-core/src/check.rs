@@ -219,11 +219,16 @@ fn run_checks(
             true => bare_detached_head(git, path)?,
             false => detached_head,
         };
+        let shared_refs = !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree);
+        let mut orphan_heads = Vec::new();
+        if let Some(dirs) = dirs.as_ref().filter(|_| shared_refs) {
+            orphan_heads = deleted_worktrees(git, path, dirs, &mut findings)?;
+        }
         let check = RefCheck {
             detached_head: detached_head.as_deref(),
-            shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
+            shared_refs,
+            orphan_heads,
         };
-        let shared_refs = check.shared_refs;
         let pushed = Pushed::offline(&refs);
         findings.extend(unpushed_findings(git, path, &refs, &pushed, check)?);
         // reposafe reads history without grafts, but the file is local-only state.
@@ -393,6 +398,86 @@ fn hidden_changes(
             .details(changed)
             .evidence("git ls-files -v"),
     ))
+}
+
+/// Linked worktrees whose folder is gone. Their HEAD and index stay in this repo, and no other
+/// scan checks them. Returns their HEAD commits by name, and adds a finding for each whose index
+/// holds staged changes. Costs nothing without such worktrees, otherwise one `cat-file` call
+/// plus one `diff-index` call each.
+fn deleted_worktrees(
+    git: &Git,
+    path: &Path,
+    dirs: &GitDirs,
+    findings: &mut Vec<Finding>,
+) -> Result<Vec<(String, String)>, GitError> {
+    let Ok(entries) = std::fs::read_dir(dirs.common_dir.join("worktrees")) else {
+        return Ok(Vec::new());
+    };
+    let mut deleted = Vec::new();
+    for entry in entries.flatten() {
+        let admin = entry.path();
+        let Ok(gitfile) = std::fs::read(admin.join("gitdir")) else {
+            continue;
+        };
+        let end = gitfile
+            .iter()
+            .rposition(|b| !matches!(b, b'\n' | b'\r'))
+            .map_or(0, |i| i + 1);
+        let folder = admin.join(path_from_bytes(&gitfile[..end]));
+        if folder.parent().is_none_or(|f| !f.exists()) {
+            deleted.push((entry.file_name().to_string_lossy().into_owned(), admin));
+        }
+    }
+    if deleted.is_empty() {
+        return Ok(Vec::new());
+    }
+    deleted.sort();
+
+    let input: String = deleted
+        .iter()
+        .map(|(name, _)| format!("worktrees/{name}/HEAD\n"))
+        .collect();
+    let out = git.run_with_input(path, ["cat-file", "--batch-check"], input.as_bytes())?;
+    let mut heads = Vec::new();
+    for ((name, admin), line) in deleted.iter().zip(String::from_utf8_lossy(&out).lines()) {
+        let mut fields = line.split(' ');
+        let head = match (fields.next(), fields.next()) {
+            (Some(oid), Some("commit")) => Some(oid.to_string()),
+            _ => None,
+        };
+        let staged = match &head {
+            Some(oid) => {
+                let git_dir = std::ffi::OsString::from(format!("--git-dir={}", admin.display()));
+                let args = [
+                    git_dir,
+                    "diff-index".into(),
+                    "--cached".into(),
+                    "--name-only".into(),
+                    oid.into(),
+                ];
+                !git.run(path, args)?.is_empty()
+            }
+            // An unborn HEAD leaves only the index to go by.
+            None => admin.join("index").exists(),
+        };
+        if staged {
+            findings.push(
+                Finding::new(
+                    FindingKind::Staged,
+                    Level::AtRisk,
+                    format!("Deleted worktree {name} has staged changes in its index"),
+                )
+                .details(vec![name.clone()])
+                .evidence(format!(
+                    "git --git-dir=\"$(git rev-parse --git-common-dir)/worktrees/{name}\" diff --cached --stat"
+                )),
+            );
+        }
+        if let Some(oid) = head {
+            heads.push((name.clone(), oid));
+        }
+    }
+    Ok(heads)
 }
 
 /// Whether the executable bit on disk differs from the index, where Git tracks it.

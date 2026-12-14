@@ -135,6 +135,9 @@ pub(crate) struct RefCheck<'a> {
     /// Report branches and tags. A linked worktree shares them with its main repo, which
     /// reports them once.
     pub shared_refs: bool,
+    /// HEADs of linked worktrees whose folder is gone, by worktree name. Nothing else checks
+    /// them, but their commits are still only in this repo.
+    pub orphan_heads: Vec<(String, String)>,
 }
 
 /// Branches, tags and a detached HEAD with commits that `pushed` doesn't contain, and tags
@@ -164,6 +167,12 @@ pub(crate) fn unpushed_findings(
             .filter(|c| is_unpushed(c)),
     );
     tips.extend(head);
+    let orphan_heads: Vec<&(String, String)> = check
+        .orphan_heads
+        .iter()
+        .filter(|(_, oid)| is_unpushed(oid))
+        .collect();
+    tips.extend(orphan_heads.iter().map(|(_, oid)| oid.as_str()));
     if check.shared_refs {
         tips.extend(
             refs.replacements
@@ -209,11 +218,31 @@ pub(crate) fn unpushed_findings(
         findings.extend(replacement_findings(&refs.replacements, &graph));
         findings.extend(tag_findings(tags, pushed, &graph));
     }
+    let on_branches: HashSet<&str> = branches
+        .iter()
+        .flat_map(|(_, oid)| graph.reachable(oid))
+        .collect();
+    for (name, oid) in orphan_heads {
+        let n = graph
+            .reachable(oid)
+            .into_iter()
+            .filter(|c| !on_branches.contains(c))
+            .count();
+        if n > 0 {
+            findings.push(
+                Finding::new(
+                    FindingKind::DetachedHead,
+                    Level::AtRisk,
+                    format!("Deleted worktree {name} has {} on no branch", commits(n)),
+                )
+                .details(vec![oid.clone()])
+                .evidence(format!(
+                    "git log --oneline worktrees/{name}/HEAD --not --remotes --branches"
+                )),
+            );
+        }
+    }
     if let Some(head) = head {
-        let on_branches: HashSet<&str> = branches
-            .iter()
-            .flat_map(|(_, oid)| graph.reachable(oid))
-            .collect();
         let n = graph
             .reachable(head)
             .into_iter()
