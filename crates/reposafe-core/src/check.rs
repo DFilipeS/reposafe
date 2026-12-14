@@ -107,6 +107,7 @@ impl PendingCheck {
         let mut urls: Vec<String> = refs
             .remotes
             .iter()
+            .filter(|remote| !remote.non_utf8)
             .flat_map(Remote::all_urls)
             .map(|url| absolute_url(url, &self.location.path))
             .collect();
@@ -169,6 +170,23 @@ fn remote_findings(
     let mut findings = Vec::new();
     let mut live: Vec<ServerRef> = Vec::new();
     for remote in &to_check.remotes {
+        if remote.non_utf8 {
+            tracing::warn!(repo = ?path, remote = %remote.name, "remote URL isn't UTF-8");
+            findings.push(
+                Finding::new(
+                    FindingKind::RemoteUnreachable,
+                    Level::AtRisk,
+                    format!(
+                        "Remote {} has a URL that isn't valid UTF-8, so reposafe can't ask its \
+                         server",
+                        remote.name
+                    ),
+                )
+                .details(remote.all_urls().into_iter().map(String::from).collect())
+                .evidence(format!("git remote get-url --all {}", remote.name)),
+            );
+            continue;
+        }
         for url in remote.all_urls() {
             let Some(status) = servers.get(&absolute_url(url, path)) else {
                 continue;

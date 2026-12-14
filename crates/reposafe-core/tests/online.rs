@@ -754,3 +754,44 @@ fn history_a_shallow_server_cut_off_is_not_verified() {
         );
     });
 }
+
+#[test]
+fn a_remote_url_that_isnt_utf8_is_at_risk() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        commit(&repo, "mine.txt");
+        // The server at the path a lossy reading of the URL names has the commit; Git's own
+        // path, with the raw byte, doesn't exist.
+        let lossy = fx.remotes.join("b\u{FFFD}.git");
+        git(
+            &fx.remotes,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                fx.remotes.join("app.git").to_str().unwrap(),
+                lossy.to_str().unwrap(),
+            ],
+        );
+        git(&repo, &["push", "-q", lossy.to_str().unwrap(), "main"]);
+        git(&repo, &["config", "remote.origin.url", "PLACEHOLDER"]);
+        let mut url = format!("{}/b", server().url(&fx.remotes)).into_bytes();
+        url.extend_from_slice(b"\xff.git");
+        let config = repo.join(".git/config");
+        let text = fs::read(&config).unwrap();
+        let at = text.windows(11).position(|w| w == b"PLACEHOLDER").unwrap();
+        let mut patched = text[..at].to_vec();
+        patched.extend_from_slice(&url);
+        patched.extend_from_slice(&text[at + 11..]);
+        fs::write(&config, patched).unwrap();
+
+        let report = check(&repo);
+        assert_eq!(report.verdict, Level::AtRisk, "{:#?}", report.findings);
+        assert!(
+            finding(&report, FindingKind::RemoteUnreachable)
+                .message
+                .contains("UTF-8")
+        );
+    });
+}

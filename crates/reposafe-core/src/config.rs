@@ -7,6 +7,8 @@ use crate::git::{Git, GitError};
 pub(crate) struct RepoConfig {
     /// `(scope, key, value)`. Section and variable names are lowercase; subsections keep case.
     entries: Vec<(String, String, String)>,
+    /// Keys with a value that isn't UTF-8, which `entries` holds only lossily.
+    non_utf8: std::collections::HashSet<String>,
 }
 
 /// A remote's effective URLs, resolved the way Git resolves them.
@@ -19,6 +21,8 @@ pub(crate) struct Remote {
     /// set; otherwise the `url` values that `url.<base>.pushInsteadOf` rewrites, if any do;
     /// otherwise the fetch URLs.
     pub push_urls: Vec<String>,
+    /// A URL isn't UTF-8, so the strings above don't name the server Git uses.
+    pub non_utf8: bool,
 }
 
 impl Remote {
@@ -44,11 +48,15 @@ impl RepoConfig {
     fn parse(out: &[u8]) -> Self {
         let mut fields = out.split(|b| *b == 0).map(String::from_utf8_lossy);
         let mut entries = Vec::new();
+        let mut non_utf8 = std::collections::HashSet::new();
         while let (Some(scope), Some(kv)) = (fields.next(), fields.next()) {
             let (key, value) = kv.split_once('\n').unwrap_or((&kv, ""));
+            if matches!(kv, std::borrow::Cow::Owned(_)) {
+                non_utf8.insert(key.to_string());
+            }
             entries.push((scope.into_owned(), key.to_string(), value.to_string()));
         }
-        Self { entries }
+        Self { entries, non_utf8 }
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -102,14 +110,18 @@ impl RepoConfig {
                 .iter()
                 .chain(&pushurls)
                 .any(|url| prefixes.iter().any(|p| url.starts_with(p)));
+            let mut non_utf8 = ["url", "pushurl"]
+                .iter()
+                .any(|var| self.non_utf8.contains(&format!("remote.{name}.{var}")));
             let (fetch_urls, push_urls) = if rewritten {
-                let get_url = |push: bool| -> Result<Vec<String>, GitError> {
+                let mut get_url = |push: bool| -> Result<Vec<String>, GitError> {
                     let mut args = vec!["remote", "get-url", "--all"];
                     if push {
                         args.push("--push");
                     }
                     args.extend(["--", name]);
                     let out = git.run(repo, args)?;
+                    non_utf8 |= std::str::from_utf8(&out).is_err();
                     Ok(dedup(
                         String::from_utf8_lossy(&out).lines().map(String::from),
                     ))
@@ -134,6 +146,7 @@ impl RepoConfig {
                 name: name.to_string(),
                 fetch_urls,
                 push_urls,
+                non_utf8,
             });
         }
         Ok(remotes)
