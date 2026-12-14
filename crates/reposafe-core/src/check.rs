@@ -217,44 +217,55 @@ fn hidden_changes(
         return Ok(None);
     }
     let out = git.run(path, ["ls-files", "-v", "-s", "-z"])?;
-    let out = String::from_utf8_lossy(&out);
     // `<tag> <mode> <object> <stage>\t<path>`, where `S` or a lowercase tag marks a hidden file.
-    let flagged: Vec<(&str, &str)> = out
-        .split('\0')
+    // Paths stay raw bytes: they may hold newlines or bytes that aren't UTF-8.
+    let flagged: Vec<(&[u8], &[u8])> = out
+        .split(|b| *b == 0)
         .filter_map(|record| {
-            let (meta, file) = record.split_once('\t')?;
-            let mut fields = meta.split(' ');
+            let tab = record.iter().position(|b| *b == b'\t')?;
+            let (meta, file) = (&record[..tab], &record[tab + 1..]);
+            let mut fields = meta.split(|b| *b == b' ');
             let tag = fields.next()?;
             let (_, oid, stage) = (fields.next()?, fields.next()?, fields.next()?);
-            let hidden = tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase());
+            let hidden = tag == b"S" || tag.iter().all(u8::is_ascii_lowercase);
             // Sparse checkouts leave skip-worktree files off the disk; nothing was edited.
             let on_disk = path
-                .join(file)
+                .join(path_from_bytes(file))
                 .symlink_metadata()
                 .is_ok_and(|m| !m.is_dir());
-            (hidden && stage == "0" && !file.contains('\n') && on_disk).then_some((file, oid))
+            (hidden && stage == b"0" && on_disk).then_some((file, oid))
         })
         .collect();
     if flagged.is_empty() {
         return Ok(None);
     }
-    let input: String = flagged
+    // Paths go on the command line after `--`, in batches that fit Windows' 32 KB limit.
+    let mut hashes = Vec::new();
+    let mut batch: Vec<std::ffi::OsString> = Vec::new();
+    let mut batch_len = 0;
+    for (i, (file, _)) in flagged.iter().enumerate() {
+        batch.push(path_from_bytes(file).into_os_string());
+        batch_len += file.len() + 3;
+        if batch_len > 24_000 || i + 1 == flagged.len() {
+            let args = no_repo_filters
+                .iter()
+                .map(std::ffi::OsString::from)
+                .chain(["hash-object".into(), "--".into()])
+                .chain(batch.drain(..));
+            hashes.extend(
+                git.run(path, args)?
+                    .split(|b| *b == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(<[u8]>::to_vec),
+            );
+            batch_len = 0;
+        }
+    }
+    let mut changed: Vec<String> = hashes
         .iter()
-        .map(|(file, _)| format!("{file}\n"))
-        .collect();
-    let out = git.run_with_input(
-        path,
-        no_repo_filters
-            .iter()
-            .map(String::as_str)
-            .chain(["hash-object", "--stdin-paths"]),
-        input.as_bytes(),
-    )?;
-    let mut changed: Vec<String> = String::from_utf8_lossy(&out)
-        .lines()
         .zip(&flagged)
-        .filter(|(hash, (_, oid))| hash != oid)
-        .map(|(_, (file, _))| file.to_string())
+        .filter(|(hash, (_, oid))| hash.as_slice() != *oid)
+        .map(|(_, (file, _))| String::from_utf8_lossy(file).into_owned())
         .collect();
     if changed.is_empty() {
         return Ok(None);

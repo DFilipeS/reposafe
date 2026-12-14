@@ -953,3 +953,52 @@ fn detached_head_of_a_reftable_bare_repo_is_found() {
     assert_eq!(f.message, "Detached HEAD has 1 commit on no branch");
     assert_eq!(kinds(&report), vec![FindingKind::DetachedHead]);
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_edits_to_files_with_unusual_names_are_found() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fixture::new();
+    let repo = fx.repo("odd-names");
+    let mut names: Vec<&[u8]> = vec![b"a\nb", b"\"quoted\"", b"-dash"];
+    // macOS file systems only take UTF-8 names.
+    if cfg!(target_os = "linux") {
+        names.push(b"a\xff");
+    }
+    for name in &names {
+        fs::write(repo.join(OsStr::from_bytes(name)), "original\n").unwrap();
+    }
+    // Enough long names to need several hash-object batches; only the last one is edited.
+    let long: Vec<String> = (0..300)
+        .map(|i| format!("long/{i:03}-{}", "x".repeat(100)))
+        .collect();
+    for file in &long {
+        write(&repo, file, "same\n");
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "odd names"]);
+    git(&repo, &["push", "-q"]);
+    for name in &names {
+        let status = std::process::Command::new("git")
+            .args(["update-index", "--assume-unchanged", "--"])
+            .arg(OsStr::from_bytes(name))
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(repo.join(OsStr::from_bytes(name)), "edited\n").unwrap();
+    }
+    let args: Vec<&str> = ["update-index", "--assume-unchanged", "--"]
+        .into_iter()
+        .chain(long.iter().map(String::as_str))
+        .collect();
+    git(&repo, &args);
+    write(&repo, &long[299], "edited\n");
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::HiddenChanges);
+    assert_eq!(f.details.len(), names.len() + 1, "{:#?}", f.details);
+    assert!(f.details.contains(&long[299]), "{:#?}", f.details);
+    assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
+}
