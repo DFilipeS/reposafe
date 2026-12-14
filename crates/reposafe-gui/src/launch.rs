@@ -123,11 +123,19 @@ pub fn open_folder(folder: &Path, env: &Env) -> Result<Launch, String> {
     Ok(launch)
 }
 
+/// The terminals to try, best first, and a note to show the user when a setting was ignored.
+#[derive(Debug)]
+pub struct Terminals {
+    pub launches: Vec<Launch>,
+    pub note: Option<String>,
+}
+
 /// The terminals to try for `folder`, best first: Terminal on macOS, Windows Terminal then the
 /// command prompt on Windows, `$TERMINAL` then `x-terminal-emulator` elsewhere.
-pub fn terminals(folder: &Path, env: &Env) -> Result<Vec<Launch>, String> {
+pub fn terminals(folder: &Path, env: &Env) -> Result<Terminals, String> {
     check_folder(folder)?;
     let mut found = Vec::new();
+    let mut note = None;
     if cfg!(target_os = "macos") {
         if let Some(open) = env.find(OsStr::new("open")) {
             found.push(Launch::new(open).arg("-a").arg("Terminal").arg(folder));
@@ -149,22 +157,36 @@ pub fn terminals(folder: &Path, env: &Env) -> Result<Vec<Launch>, String> {
             found.push(launch);
         }
     } else {
-        let names = env
-            .terminal
-            .iter()
-            .map(OsString::as_os_str)
-            .chain([OsStr::new("x-terminal-emulator")]);
-        for name in names {
+        let mut missing = None;
+        if let Some(name) = &env.terminal {
             match env.find(name) {
                 Some(program) => found.push(Launch::new(program).dir(folder)),
-                None => tracing::debug!(?name, "terminal not found"),
+                None => {
+                    tracing::warn!(?name, "$TERMINAL not found");
+                    missing = Some(format!(
+                        "$TERMINAL `{}` wasn't found",
+                        name.to_string_lossy()
+                    ));
+                }
             }
+        }
+        if let Some(program) = env.find(OsStr::new("x-terminal-emulator")) {
+            found.push(Launch::new(program).dir(folder));
+        }
+        if let Some(missing) = missing {
+            if found.is_empty() {
+                return Err(format!("{missing}. {}", no_terminal()));
+            }
+            note = Some(format!("{missing}; using x-terminal-emulator"));
         }
     }
     if found.is_empty() {
         return Err(no_terminal());
     }
-    Ok(found)
+    Ok(Terminals {
+        launches: found,
+        note,
+    })
 }
 
 fn no_terminal() -> String {
@@ -288,7 +310,7 @@ mod tests {
         env.terminal = Some(fake_program(&bin, "my-term").into());
 
         let open = open_folder(&folder, &env).unwrap();
-        let mut launches = terminals(&folder, &env).unwrap();
+        let mut launches = terminals(&folder, &env).unwrap().launches;
         launches.push(open);
         for launch in &launches {
             assert!(launch.program.is_absolute(), "{launch:?}");
@@ -317,6 +339,7 @@ mod tests {
         env.terminal = Some("kitty".into());
         let programs: Vec<_> = terminals(&folder, &env)
             .unwrap()
+            .launches
             .into_iter()
             .map(|l| (l.program, l.args.len(), l.dir))
             .collect();
@@ -327,7 +350,10 @@ mod tests {
         );
 
         env.terminal = Some("missing-term".into());
-        assert_eq!(terminals(&folder, &env).unwrap()[0].program, fallback);
+        assert_eq!(
+            terminals(&folder, &env).unwrap().launches[0].program,
+            fallback
+        );
     }
 
     #[cfg(windows)]
@@ -339,14 +365,14 @@ mod tests {
         fs::create_dir(&bin).unwrap();
         let cmd = fake_program(&bin, "cmd.exe");
         let mut env = env_with(&[&bin]);
-        assert_eq!(terminals(&folder, &env).unwrap()[0].program, cmd);
+        assert_eq!(terminals(&folder, &env).unwrap().launches[0].program, cmd);
         let wt = fake_program(&bin, "wt.exe");
-        let launches = terminals(&folder, &env).unwrap();
+        let launches = terminals(&folder, &env).unwrap().launches;
         assert_eq!(launches[0].program, wt);
         assert_eq!(launches[0].args, ["-d", "."]);
         assert!(launches[1].new_console);
         env.comspec = Some(cmd.clone().into());
-        assert_eq!(terminals(&folder, &env).unwrap()[1].program, cmd);
+        assert_eq!(terminals(&folder, &env).unwrap().launches[1].program, cmd);
     }
 
     #[cfg(target_os = "macos")]
@@ -368,6 +394,34 @@ mod tests {
             assert!(err.contains("absolute"), "{err}");
             assert!(terminals(path, &env).unwrap_err().contains("absolute"));
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_missing_terminal_setting_is_reported_with_the_fallback() {
+        let base = tempfile::tempdir().unwrap();
+        let bin = base.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fake_program(&bin, "x-terminal-emulator");
+        let mut env = env_with(&[&bin]);
+        env.terminal = Some("kitty --single-instance".into());
+        let found = terminals(base.path(), &env).unwrap();
+        assert_eq!(found.launches.len(), 1);
+        assert_eq!(
+            found.note.as_deref(),
+            Some("$TERMINAL `kitty --single-instance` wasn't found; using x-terminal-emulator")
+        );
+
+        let empty = env_with(&[base.path()]);
+        let env = Env {
+            terminal: Some("kitty --single-instance".into()),
+            ..empty
+        };
+        let err = terminals(base.path(), &env).unwrap_err();
+        assert!(
+            err.contains("$TERMINAL `kitty --single-instance` wasn't found"),
+            "{err}"
+        );
     }
 
     #[test]

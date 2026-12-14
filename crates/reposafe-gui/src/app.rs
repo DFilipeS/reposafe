@@ -548,9 +548,11 @@ impl ReposafeApp {
 
     fn open_terminal(&mut self, path: &Path, cx: &mut Context<Self>) {
         let result = launch::terminals(path, &launch::Env::current())
-            .and_then(|launches| launch::spawn_first(&launches));
-        if let Err(err) = result {
-            self.show_error(err, cx);
+            .and_then(|found| launch::spawn_first(&found.launches).map(|()| found.note));
+        match result {
+            Ok(Some(note)) => self.show_error(note, cx),
+            Ok(None) => {}
+            Err(err) => self.show_error(err, cx),
         }
     }
 
