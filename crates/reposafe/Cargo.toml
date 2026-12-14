@@ -1,0 +1,7 @@
+[package]
+name = "reposafe"
+description = "Find Git repositories holding work that exists only on this disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
