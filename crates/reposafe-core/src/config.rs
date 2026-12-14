@@ -123,7 +123,8 @@ impl RepoConfig {
             .collect()
     }
 
-    /// Applies the longest matching `url.<base><suffix>` prefix, as Git does.
+    /// Applies the longest matching `url.<base><suffix>` prefix, as Git does. Of equally long
+    /// prefixes, Git keeps the first one in config order.
     fn rewrite_url(&self, url: &str, suffix: &str) -> String {
         self.entries
             .iter()
@@ -131,7 +132,13 @@ impl RepoConfig {
                 let base = key.strip_prefix("url.")?.strip_suffix(suffix)?;
                 url.starts_with(prefix.as_str()).then_some((base, prefix))
             })
-            .max_by_key(|(_, prefix)| prefix.len())
+            .fold(
+                None,
+                |best: Option<(&str, &String)>, (base, prefix)| match best {
+                    Some((_, kept)) if kept.len() >= prefix.len() => best,
+                    _ => Some((base, prefix)),
+                },
+            )
             .map_or_else(
                 || url.to_string(),
                 |(base, prefix)| format!("{base}{}", &url[prefix.len()..]),
@@ -248,6 +255,40 @@ mod tests {
                 remote("c", &["https://other/c.git"], &["https://other/c.git"]),
             ]
         );
+    }
+
+    /// Reads each case's URLs back from Git itself and compares.
+    #[test]
+    fn urls_match_git_remote_get_url() {
+        use crate::fixture::{Fixture, git};
+        let fx = Fixture::new();
+        let repo = fx.local_repo("urls");
+        for (key, value) in [
+            ("url./first/.insteadOf", "https://host/"),
+            ("url./second/.insteadOf", "https://host/"),
+            ("url./push-first/.pushInsteadOf", "https://host/"),
+            ("url./push-second/.pushInsteadOf", "https://host/"),
+            ("url./longer/.pushInsteadOf", "https://host/b"),
+            ("remote.a.url", "https://host/a.git"),
+            ("remote.b.url", "https://host/b.git"),
+            ("remote.c.url", "https://host/c.git"),
+            ("remote.c.pushurl", "https://host/c-push.git"),
+        ] {
+            git(&repo, &["config", "--add", key, value]);
+        }
+        let config = RepoConfig::read(&Git::detect().unwrap(), &repo).unwrap();
+        for remote in config.remotes() {
+            let urls = |push: bool| -> Vec<String> {
+                let mut args = vec!["remote", "get-url", "--all"];
+                if push {
+                    args.push("--push");
+                }
+                args.push(&remote.name);
+                git(&repo, &args).lines().map(String::from).collect()
+            };
+            assert_eq!(remote.fetch_urls, urls(false), "{}", remote.name);
+            assert_eq!(remote.push_urls, urls(true), "{}", remote.name);
+        }
     }
 
     #[test]

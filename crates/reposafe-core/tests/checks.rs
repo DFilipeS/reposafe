@@ -1142,3 +1142,46 @@ fn hidden_symlink_retarget_is_found_when_core_symlinks_is_false() {
         vec!["s"]
     );
 }
+
+#[test]
+fn the_first_of_equally_long_push_rewrites_wins_as_in_git() {
+    let fx = Fixture::new();
+    let repo = fx.repo("tie");
+    let backup = fx.remotes.join("tie-target.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", backup.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+    );
+    let local = format!("{}/", fx.remotes.to_str().unwrap());
+    git(
+        &repo,
+        &[
+            "config",
+            &format!("url.{local}.pushInsteadOf"),
+            "https://example.invalid/",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "config",
+            "url.https://other.invalid/.pushInsteadOf",
+            "https://example.invalid/",
+        ],
+    );
+    let pushes = git(&repo, &["remote", "get-url", "--push", "--all", "origin"]);
+    assert_eq!(pushes.trim(), format!("{local}repo"));
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::LocalRemote);
+    assert_eq!(f.details, vec![format!("{local}repo")]);
+}
