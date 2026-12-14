@@ -639,7 +639,7 @@ fn remotes_on_the_same_disk_are_at_risk() {
     for (name, url) in cases {
         let repo = fx.local_repo(name);
         git(&repo, &["remote", "add", "backup", &url]);
-        git(&repo, &["push", "-q", "backup", "main"]);
+        git(&repo, &["push", "-q", "backup", &format!("main:{name}")]);
         let report = check(&repo, RepoKind::WorkTree);
         let f = finding(&report, FindingKind::LocalRemote);
         assert_eq!(f.level, Level::AtRisk, "{name}");
