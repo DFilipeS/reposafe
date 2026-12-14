@@ -187,7 +187,8 @@ jobs:
           installer=$(ls dist/reposafe-gui-*)
           case "$RUNNER_OS" in
             macOS)
-              hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$installer"
+              # The disk image shows its license first and waits for an answer.
+              printf 'Y\n' | hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$installer" > /dev/null
               find "$RUNNER_TEMP/dmg" -maxdepth 4 | sort
               app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
               plutil -p "$app/Contents/Info.plist"
