@@ -222,7 +222,7 @@ fn run_checks(
         let shared_refs = !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree);
         let mut orphan_heads = Vec::new();
         if let Some(dirs) = dirs.as_ref().filter(|_| shared_refs) {
-            orphan_heads = deleted_worktrees(git, path, dirs, &mut findings)?;
+            orphan_heads = unlinked_worktrees(git, path, dirs, &mut findings)?;
         }
         let check = RefCheck {
             detached_head: detached_head.as_deref(),
@@ -400,11 +400,12 @@ fn hidden_changes(
     ))
 }
 
-/// Linked worktrees whose folder is gone. Their HEAD and index stay in this repo, and no other
-/// scan checks them. Returns their HEAD commits by name, and adds a finding for each whose index
-/// holds staged changes. Costs nothing without such worktrees, otherwise one `cat-file` call
-/// plus one `diff-index` call each.
-fn deleted_worktrees(
+/// Linked worktree entries in this repo that no working tree uses any more, such as one whose
+/// folder was deleted, or replaced by something else, outside Git. Their HEAD and index stay in
+/// this repo, and no other scan checks them. Returns their HEAD commits by name, and adds a
+/// finding for each whose index holds staged changes or that can't be read. Costs nothing
+/// without such entries, otherwise one `cat-file` call plus one `diff-index` call each.
+fn unlinked_worktrees(
     git: &Git,
     path: &Path,
     dirs: &GitDirs,
@@ -414,19 +415,24 @@ fn deleted_worktrees(
         return Ok(Vec::new());
     };
     let mut deleted = Vec::new();
-    for entry in entries.flatten() {
-        let admin = entry.path();
-        let Ok(gitfile) = std::fs::read(admin.join("gitdir")) else {
-            continue;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                findings.push(unreadable_worktree("?", &err.to_string()));
+                continue;
+            }
         };
-        let end = gitfile
-            .iter()
-            .rposition(|b| !matches!(b, b'\n' | b'\r'))
-            .map_or(0, |i| i + 1);
-        let folder = admin.join(path_from_bytes(&gitfile[..end]));
-        if folder.parent().is_none_or(|f| !f.exists()) {
-            deleted.push((entry.file_name().to_string_lossy().into_owned(), admin));
+        let admin = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !admin.is_dir() || is_linked_back(&admin) {
+            continue;
         }
+        if !admin.join("HEAD").is_file() {
+            findings.push(unreadable_worktree(&name, "it has no HEAD file"));
+            continue;
+        }
+        deleted.push((name, admin));
     }
     if deleted.is_empty() {
         return Ok(Vec::new());
@@ -465,7 +471,7 @@ fn deleted_worktrees(
                 Finding::new(
                     FindingKind::Staged,
                     Level::AtRisk,
-                    format!("Deleted worktree {name} has staged changes in its index"),
+                    format!("Unlinked worktree {name} has staged changes in its index"),
                 )
                 .details(vec![name.clone()])
                 .evidence(format!(
@@ -478,6 +484,44 @@ fn deleted_worktrees(
         }
     }
     Ok(heads)
+}
+
+/// A worktree entry is in use only when its `gitdir` file names a `.git` file that points back to
+/// the same entry. Anything else, including an entry reposafe can't read, isn't trusted.
+fn is_linked_back(admin: &Path) -> bool {
+    let target = |file: &Path, base: &Path| -> Option<std::path::PathBuf> {
+        let text = std::fs::read(file).ok()?;
+        let end = text
+            .iter()
+            .rposition(|b| !matches!(b, b'\n' | b'\r'))
+            .map_or(0, |i| i + 1);
+        let line = &text[..end];
+        let target = crate::gitdir::gitfile_target(line).unwrap_or(line);
+        Some(base.join(path_from_bytes(target)))
+    };
+    let Some(gitfile) = target(&admin.join("gitdir"), admin) else {
+        return false;
+    };
+    if !gitfile.is_file() {
+        return false;
+    }
+    let Some(back) = gitfile.parent().and_then(|w| target(&gitfile, w)) else {
+        return false;
+    };
+    match (dunce::canonicalize(back), dunce::canonicalize(admin)) {
+        (Ok(back), Ok(admin)) => back == admin,
+        _ => false,
+    }
+}
+
+fn unreadable_worktree(name: &str, why: &str) -> Finding {
+    Finding::new(
+        FindingKind::Unreadable,
+        Level::AtRisk,
+        format!("Couldn't read linked worktree entry {name}: {why}"),
+    )
+    .details(vec![name.to_string()])
+    .evidence("git worktree list --porcelain")
 }
 
 /// Whether the executable bit on disk differs from the index, where Git tracks it.

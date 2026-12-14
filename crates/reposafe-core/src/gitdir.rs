@@ -7,7 +7,7 @@ use crate::model::{RepoKind, RepoLocation};
 
 /// The path in a `.git` file, read as Git reads it: after `gitdir: `, up to the line ending.
 /// Spaces are part of the path.
-fn gitfile_target(text: &[u8]) -> Option<&[u8]> {
+pub(crate) fn gitfile_target(text: &[u8]) -> Option<&[u8]> {
     let mut end = text.len();
     while end > 0 && matches!(text[end - 1], b'\n' | b'\r') {
         end -= 1;

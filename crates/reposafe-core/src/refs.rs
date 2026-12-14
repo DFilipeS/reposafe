@@ -135,8 +135,8 @@ pub(crate) struct RefCheck<'a> {
     /// Report branches and tags. A linked worktree shares them with its main repo, which
     /// reports them once.
     pub shared_refs: bool,
-    /// HEADs of linked worktrees whose folder is gone, by worktree name. Nothing else checks
-    /// them, but their commits are still only in this repo.
+    /// HEADs of linked worktree entries no working tree uses any more, by entry name. Nothing
+    /// else checks them, but their commits are still only in this repo.
     pub orphan_heads: Vec<(String, String)>,
 }
 
@@ -233,7 +233,7 @@ pub(crate) fn unpushed_findings(
                 Finding::new(
                     FindingKind::DetachedHead,
                     Level::AtRisk,
-                    format!("Deleted worktree {name} has {} on no branch", commits(n)),
+                    format!("Unlinked worktree {name} has {} on no branch", commits(n)),
                 )
                 .details(vec![oid.clone()])
                 .evidence(format!(

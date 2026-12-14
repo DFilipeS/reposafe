@@ -1238,12 +1238,12 @@ fn work_left_by_a_deleted_worktree_is_at_risk() {
     assert_eq!(head.level, Level::AtRisk);
     assert_eq!(
         head.message,
-        "Deleted worktree drop has 1 commit on no branch"
+        "Unlinked worktree drop has 1 commit on no branch"
     );
     let index = finding(&report, FindingKind::Staged);
     assert_eq!(
         index.message,
-        "Deleted worktree drop-staged has staged changes in its index"
+        "Unlinked worktree drop-staged has staged changes in its index"
     );
     assert_eq!(
         kinds(&report),
@@ -1302,4 +1302,62 @@ fn push_rewrites_from_included_config_are_resolved_by_git() {
         "Remote origin is a folder on the same disk as this repo"
     );
     assert_eq!(f.details, vec![format!("{local}repo")]);
+}
+
+/// A pushed repo with a detached worktree at `remotes/<name>` that made one private commit,
+/// whose folder was then deleted outside Git.
+fn repo_with_deleted_worktree(
+    fx: &Fixture,
+    name: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let repo = fx.repo(name);
+    let worktree = fx.remotes.join(format!("{name}-drop"));
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    write(&worktree, "README.md", "private\n");
+    git(&worktree, &["commit", "-q", "-am", "private"]);
+    fs::remove_dir_all(&worktree).unwrap();
+    (repo, worktree)
+}
+
+#[test]
+fn a_new_repo_in_a_deleted_worktrees_folder_doesnt_hide_its_commits() {
+    let fx = Fixture::new();
+    let (repo, worktree) = repo_with_deleted_worktree(&fx, "recloned");
+    git(
+        &fx.remotes,
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::DetachedHead).message,
+        "Unlinked worktree recloned-drop has 1 commit on no branch"
+    );
+}
+
+#[test]
+fn a_worktree_entry_without_its_gitdir_file_is_still_checked() {
+    let fx = Fixture::new();
+    let (repo, _) = repo_with_deleted_worktree(&fx, "no-gitdir");
+    fs::remove_file(repo.join(".git/worktrees/no-gitdir-drop/gitdir")).unwrap();
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::DetachedHead).message,
+        "Unlinked worktree no-gitdir-drop has 1 commit on no branch"
+    );
 }
