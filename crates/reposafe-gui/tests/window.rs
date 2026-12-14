@@ -72,7 +72,7 @@ async fn filters_selects_and_acknowledges_through_the_window(cx: &mut TestAppCon
         window.render_frame(cx);
         assert_eq!(
             window.find("status").label(),
-            Some("1 repos hold work that exists only on this disk")
+            Some("1 repo holds work that exists only on this disk")
         );
 
         window.click("verdict-safe", cx);
@@ -154,7 +154,7 @@ async fn an_unreadable_root_is_never_shown_as_safe(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find("walk-errors").label(),
-            Some("1 folders couldn't be read")
+            Some("1 folder couldn't be read")
         );
     })
     .unwrap();

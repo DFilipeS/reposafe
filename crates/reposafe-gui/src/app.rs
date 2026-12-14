@@ -87,10 +87,10 @@ impl TableDelegate for RepoTable {
     fn column(&self, col: usize, _: &App) -> Column {
         match col {
             COL_VERDICT => Column::new("verdict", "Verdict")
-                .width(px(140.))
+                .width(px(130.))
                 .descending(),
-            COL_PATH => Column::new("path", "Path").width(px(460.)).sortable(),
-            COL_BRANCH => Column::new("branch", "Branch").width(px(160.)).sortable(),
+            COL_PATH => Column::new("path", "Path").width(px(380.)).sortable(),
+            COL_BRANCH => Column::new("branch", "Branch").width(px(140.)).sortable(),
             _ => Column::new("findings", "Findings")
                 .width(px(90.))
                 .text_right()
@@ -206,6 +206,10 @@ pub fn display_path(path: &Path) -> String {
         .collect()
 }
 
+fn count_of(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 fn branch_label(report: &RepoReport) -> String {
     match &report.branch {
         Some(branch) => branch.clone(),
@@ -228,7 +232,7 @@ fn verdict_badge(level: Level, cx: &App) -> Div {
     let color = level_color(level, cx);
     h_flex()
         .gap_2()
-        .child(div().size_2().rounded_full().bg(color))
+        .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
         .child(div().text_color(color).child(level.label()))
 }
 
@@ -764,7 +768,7 @@ impl ReposafeApp {
                     .cursor_pointer()
                     .border_color(if on { color } else { cx.theme().border })
                     .when(on, |d| d.bg(color.opacity(0.15)))
-                    .child(div().size_2().rounded_full().bg(color))
+                    .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
                     .child(div().text_sm().child(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_list(cx, |list| list.toggle_verdict(level));
@@ -840,8 +844,8 @@ impl ReposafeApp {
             Overall::Incomplete(missing) => (
                 theme.danger,
                 format!(
-                    "Scan incomplete: {} repos found but never checked",
-                    missing.len()
+                    "Scan incomplete: {} found but never checked",
+                    count_of(missing.len(), "repo", "repos")
                 ),
                 std::iter::once(
                     "reposafe can't tell whether these are safe. Treat them as at risk:".into(),
@@ -852,8 +856,8 @@ impl ReposafeApp {
             Overall::AtRisk => (
                 theme.danger,
                 format!(
-                    "{} repos hold work that exists only on this disk",
-                    list.count(Level::AtRisk)
+                    "{} work that exists only on this disk",
+                    count_of(list.count(Level::AtRisk), "repo holds", "repos hold")
                 ),
                 vec![],
             ),
@@ -864,7 +868,10 @@ impl ReposafeApp {
             ),
             Overall::Safe => (
                 theme.success,
-                format!("All {} repos are safe to lose", list.checked()),
+                format!(
+                    "All {} safe to lose",
+                    count_of(list.checked(), "repo is", "repos are")
+                ),
                 vec![],
             ),
         };
@@ -901,8 +908,8 @@ impl ReposafeApp {
                         .id("walk-errors")
                         .role(Role::Alert)
                         .aria_label(SharedString::from(format!(
-                            "{} folders couldn't be read",
-                            walk_errors.len()
+                            "{} couldn't be read",
+                            count_of(walk_errors.len(), "folder", "folders")
                         )))
                         .test_support()
                         .px_3()
@@ -916,14 +923,14 @@ impl ReposafeApp {
                                 .text_color(warning)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!(
-                                    "{} folders couldn't be read, so repos inside them weren't checked",
-                                    walk_errors.len()
+                                    "{} couldn't be read, so repos inside weren't checked",
+                                    count_of(walk_errors.len(), "folder", "folders")
                                 )),
                         )
                         .children(
-                            walk_errors
-                                .iter()
-                                .map(|e| div().text_sm().child(display_path(Path::new(&e.message)))),
+                            walk_errors.iter().map(|e| {
+                                div().text_sm().child(display_path(Path::new(&e.message)))
+                            }),
                         ),
                 )
             })
