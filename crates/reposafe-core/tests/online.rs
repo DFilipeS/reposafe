@@ -596,3 +596,28 @@ fn partial_clones_are_not_verified_with_git_that_cant_stop_lazy_fetches() {
         );
     });
 }
+
+#[test]
+fn a_tag_counts_as_pushed_when_any_server_has_it_at_the_same_object() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        for (name, matching) in [("first", "origin"), ("second", "mirror")] {
+            let repo = fx.repo(name);
+            fx.repo(&format!("{name}-mirror"));
+            let mirror = fx.remotes.join(format!("{name}-mirror.git"));
+            git(&repo, &["remote", "add", "mirror", &server().url(&mirror)]);
+            git(&repo, &["push", "-q", "mirror", "main:main", "--force"]);
+            let other = if matching == "origin" {
+                "mirror"
+            } else {
+                "origin"
+            };
+            git(&repo, &["tag", "-a", "-m", "elsewhere", "v1"]);
+            git(&repo, &["push", "-q", other, "v1"]);
+            git(&repo, &["tag", "-d", "v1"]);
+            git(&repo, &["tag", "-a", "-m", "mine", "v1"]);
+            git(&repo, &["push", "-q", matching, "v1"]);
+            assert_eq!(check(&repo).findings, vec![], "tag pushed to {matching}");
+        }
+    });
+}

@@ -114,8 +114,9 @@ impl Refs {
 pub(crate) struct Pushed {
     /// Commits a remote has, together with their history.
     pub tips: HashSet<String>,
-    /// Tag names with the object each points at on the server, or `None` when unknown.
-    pub tags: Option<HashMap<String, String>>,
+    /// Tag names with the object each points at on some server, or `None` when unknown.
+    /// Servers can disagree, so one name can appear with several objects.
+    pub tags: Option<HashSet<(String, String)>>,
     /// A server has a tip that isn't on this disk, so commits outside `tips` may still be on
     /// that server. Only a fetch can tell.
     pub missing: bool,
@@ -412,7 +413,7 @@ fn tag_findings(tags: &[Tag], pushed: &Pushed, graph: &Graph) -> Vec<Finding> {
             continue;
         }
         match &pushed.tags {
-            Some(server) if server.get(&tag.name) == Some(&tag.oid) => {}
+            Some(server) if server.contains(&(tag.name.clone(), tag.oid.clone())) => {}
             Some(_) => at_risk.push(format!("{} (not on the server)", tag.name)),
             None => unverified.push(tag.name.clone()),
         }
