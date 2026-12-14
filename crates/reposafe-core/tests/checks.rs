@@ -848,3 +848,65 @@ fn replace_refs_cant_hide_unpushed_commits() {
     );
     assert_eq!(found[1].level, Level::AtRisk);
 }
+
+/// A bare clone of a pushed repo, with its origin and remote-tracking ref set up.
+fn pushed_bare(fx: &Fixture, name: &str) -> std::path::PathBuf {
+    let repo = fx.repo(&format!("{name}-src"));
+    let bare = fx.scan_root.join(format!("{name}.git"));
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+    );
+    git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
+    bare
+}
+
+#[test]
+fn stashes_left_in_a_bare_repo_are_at_risk() {
+    let fx = Fixture::new();
+    let bare = pushed_bare(&fx, "stashed");
+    let worktree = fx.remotes.join("stash-wt");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    write(&worktree, "README.md", "one\n");
+    git(&worktree, &["stash", "-q"]);
+    write(&worktree, "README.md", "two\n");
+    git(&worktree, &["stash", "-q"]);
+    git(
+        &bare,
+        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+
+    let report = check(&bare, RepoKind::Bare);
+    let f = finding(&report, FindingKind::Stash);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(f.message, "2 stashes");
+    assert_eq!(
+        f.evidence.as_deref(),
+        Some("git log -g --oneline refs/stash")
+    );
+    assert_eq!(kinds(&report), vec![FindingKind::Stash]);
+}

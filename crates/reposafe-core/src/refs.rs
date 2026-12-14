@@ -23,6 +23,8 @@ pub(crate) struct Refs {
     /// `refs/replace/*` refs with the commit each points at, if it is one.
     replacements: Vec<(String, Option<String>)>,
     remote_tips: Vec<String>,
+    /// `refs/stash` exists. A bare repo keeps it after the worktree that made it is gone.
+    pub has_stash: bool,
 }
 
 impl Refs {
@@ -36,6 +38,7 @@ impl Refs {
                 "refs/tags",
                 "refs/remotes",
                 "refs/replace",
+                "refs/stash",
             ],
         )?;
         let (mut refs, unpeeled) = Self::parse(&String::from_utf8_lossy(&out));
@@ -75,6 +78,8 @@ impl Refs {
                     oid: oid.to_string(),
                     commit,
                 });
+            } else if name == "refs/stash" {
+                refs.has_stash = true;
             } else if name.starts_with("refs/replace/") {
                 refs.replacements.push((name.to_string(), commit));
             } else if let Some(commit) = commit {

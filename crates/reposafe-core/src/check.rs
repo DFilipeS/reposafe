@@ -162,8 +162,22 @@ fn run_checks(
 
     let remotes = config.remotes();
     findings.extend(local_remote::findings(path, &remotes));
-    if !remotes.is_empty() {
-        let refs = Refs::read(git, path)?;
+    let is_bare = location.kind == RepoKind::Bare;
+    let refs = if is_bare || !remotes.is_empty() {
+        Some(Refs::read(git, path)?)
+    } else {
+        None
+    };
+    // A working tree's status counts stashes; a bare repo has no status to ask.
+    if is_bare && refs.as_ref().is_some_and(|r| r.has_stash) {
+        let out = git.run(path, ["log", "-g", "--format=%H", "refs/stash"])?;
+        let n = out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
+        findings.push(
+            Finding::new(FindingKind::Stash, Level::AtRisk, count(n.max(1), "stash"))
+                .evidence("git log -g --oneline refs/stash"),
+        );
+    }
+    if let Some(refs) = refs.filter(|_| !remotes.is_empty()) {
         let check = RefCheck {
             detached_head: detached_head.as_deref(),
             shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
