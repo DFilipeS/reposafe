@@ -678,3 +678,53 @@ fn tag_names_that_arent_utf8_must_match_the_server_byte_for_byte() {
         assert_eq!(check(&repo).findings, vec![]);
     });
 }
+
+fn file_url(path: &Path) -> String {
+    format!(
+        "file:///{}",
+        path.to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    )
+}
+
+#[test]
+fn history_a_shallow_server_cut_off_is_not_verified() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        commit(&repo, "two.txt");
+        commit(&repo, "three.txt");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let shallow = fx.remotes.join("shallow.git");
+        git(
+            &fx.remotes,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--depth",
+                "1",
+                &file_url(&fx.remotes.join("app.git")),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        git(
+            &repo,
+            &["remote", "set-url", "origin", &server().url(&shallow)],
+        );
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedCommits, Level::NotVerified)],
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            finding(&report, FindingKind::UnpushedCommits)
+                .message
+                .contains("shallow")
+        );
+    });
+}

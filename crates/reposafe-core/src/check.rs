@@ -177,6 +177,23 @@ fn remote_findings(
                 RemoteState::Reachable => {
                     if remote.push_urls.iter().any(|u| u == url) {
                         live.extend(status.refs.iter().cloned());
+                        if status.shallow {
+                            findings.push(
+                                Finding::new(
+                                    FindingKind::UnpushedCommits,
+                                    Level::NotVerified,
+                                    format!(
+                                        "Remote {} is a shallow repo, so older commits may be \
+                                         only on this disk",
+                                        remote.name
+                                    ),
+                                )
+                                .details(vec![url.to_string()])
+                                .evidence(format!(
+                                    "GIT_TRACE_PACKET=1 git -c protocol.version=0 ls-remote {url}"
+                                )),
+                            );
+                        }
                     }
                     continue;
                 }

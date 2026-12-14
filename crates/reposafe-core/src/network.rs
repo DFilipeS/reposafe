@@ -70,6 +70,9 @@ pub struct RemoteStatus {
     pub refs: Vec<ServerRef>,
     /// Git's error, for anything but reachable.
     pub message: Option<String>,
+    /// The server is a shallow repo, or reposafe couldn't tell: it lacks history before some
+    /// commits, so its tips don't prove their history was pushed.
+    pub shallow: bool,
 }
 
 type Waiter = Box<dyn FnOnce(Arc<RemoteStatus>) + Send>;
@@ -265,6 +268,7 @@ impl Inner {
                     state: RemoteState::Unreachable,
                     refs: Vec::new(),
                     message: Some(message.clone()),
+                    shallow: false,
                 };
             }
         };
@@ -282,14 +286,38 @@ impl Inner {
                 state: RemoteState::Unreachable,
                 refs: Vec::new(),
                 message: Some(message),
+                shallow: false,
             };
+        }
+        // Only protocol v0 tells whether the server is shallow, in `shallow` lines after the
+        // refs that ls-remote reads but doesn't print; the packet trace shows them.
+        let trace = tempfile::Builder::new()
+            .prefix("trace-")
+            .tempfile_in(setup.dir.path())
+            .inspect_err(|err| tracing::warn!(url, %err, "couldn't create a packet trace file"))
+            .ok();
+        let trace_path = trace
+            .as_ref()
+            .map(|t| t.path().to_string_lossy().into_owned());
+        let mut env = env;
+        if let Some(path) = &trace_path {
+            env.push(("GIT_TRACE_PACKET", path));
         }
         let result = self.git.run_with_timeout(
             setup.dir.path(),
-            ["ls-remote", "--", url],
+            ["-c", "protocol.version=0", "ls-remote", "--", url],
             &env,
             self.options.timeout,
         );
+        let shallow = result.is_ok()
+            && match trace.as_ref().map(|t| std::fs::read(t.path())) {
+                Some(Ok(trace)) => advertises_shallow(&trace),
+                Some(Err(err)) => {
+                    tracing::warn!(url, %err, "couldn't read the packet trace");
+                    true
+                }
+                None => true,
+            };
         let (state, refs, message) = match result {
             Ok(out) => (
                 RemoteState::Reachable,
@@ -304,12 +332,13 @@ impl Inner {
                 (classify(&message), Vec::new(), Some(message))
             }
         };
-        tracing::debug!(url, ?state, refs = refs.len(), "ls-remote");
+        tracing::debug!(url, ?state, refs = refs.len(), shallow, "ls-remote");
         RemoteStatus {
             url: url.to_string(),
             state,
             refs,
             message,
+            shallow,
         }
     }
 }
@@ -337,6 +366,16 @@ impl Inner {
             Err(err) => Some(format!("couldn't resolve {url}: {}", err.git_message())),
         }
     }
+}
+
+/// Whether a packet trace holds a `shallow <oid>` line the server sent.
+fn advertises_shallow(trace: &[u8]) -> bool {
+    String::from_utf8_lossy(trace).lines().any(|line| {
+        line.split_once("< shallow ").is_some_and(|(_, oid)| {
+            let oid = oid.trim();
+            oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    })
 }
 
 /// Parses `<oid> TAB <ref>` lines, folding `<tag>^{}` lines into their tag as the peeled object.
