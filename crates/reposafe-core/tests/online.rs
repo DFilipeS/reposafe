@@ -459,9 +459,20 @@ fn only_the_push_urls_server_counts_as_pushed() {
     within(TEST_LIMIT, || {
         let fx = Fixture::new();
         let repo = fx.repo("app");
-        fx.repo("push-target");
         let fetch_server = fx.remotes.join("app.git");
+        // A copy of the history so far: a separate repo's first commit matches this one only when
+        // both are made in the same second.
         let push_server = fx.remotes.join("push-target.git");
+        git(
+            &fx.remotes,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                fetch_server.to_str().unwrap(),
+                push_server.to_str().unwrap(),
+            ],
+        );
         commit(&repo, "mine.txt");
         git(&repo, &["push", "-q", "origin", "main"]);
         // Pushes now go to a server that doesn't have the commit; the fetch server does.
