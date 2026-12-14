@@ -142,7 +142,7 @@ fn run_checks(
             findings.extend(hidden_changes(git, path, dirs, &config, &no_repo_filters)?);
         }
     } else {
-        detached_head = bare_detached_head(path);
+        detached_head = None;
     }
 
     if let Some(dirs) = &dirs {
@@ -178,6 +178,10 @@ fn run_checks(
         );
     }
     if let Some(refs) = refs.filter(|_| !remotes.is_empty()) {
+        let detached_head = match is_bare {
+            true => bare_detached_head(git, path)?,
+            false => detached_head,
+        };
         let check = RefCheck {
             detached_head: detached_head.as_deref(),
             shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
@@ -284,11 +288,28 @@ fn operation_findings(dirs: &GitDirs) -> Option<Finding> {
     )
 }
 
-/// A bare repo's HEAD names a branch, unless it was detached on purpose.
-fn bare_detached_head(path: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(path.join("HEAD")).ok()?;
-    let head = head.trim();
-    (!head.starts_with("ref:") && !head.is_empty()).then(|| head.to_string())
+/// The commit a bare repo's HEAD points at when detached. Asks Git, since with the reftable
+/// backend the `HEAD` file is only a placeholder. An unborn branch has no commit.
+fn bare_detached_head(git: &Git, path: &Path) -> Result<Option<String>, GitError> {
+    let name = match git.run(
+        path,
+        [
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "-q",
+            "HEAD",
+        ],
+    ) {
+        Ok(name) => name,
+        Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if name.trim_ascii() != b"HEAD" {
+        return Ok(None);
+    }
+    let oid = git.run(path, ["rev-parse", "--verify", "HEAD"])?;
+    Ok(Some(String::from_utf8_lossy(&oid).trim().to_string()))
 }
 
 fn unreadable(err: &GitError) -> Finding {

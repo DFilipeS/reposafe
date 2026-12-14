@@ -910,3 +910,46 @@ fn stashes_left_in_a_bare_repo_are_at_risk() {
     );
     assert_eq!(kinds(&report), vec![FindingKind::Stash]);
 }
+
+#[test]
+fn detached_head_of_a_reftable_bare_repo_is_found() {
+    if Git::detect().unwrap().version() < GitVersion(2, 45, 0) {
+        eprintln!("skipped: reftable needs Git 2.45");
+        return;
+    }
+    let fx = Fixture::new();
+    let repo = fx.repo("reftable-src");
+    let bare = fx.scan_root.join("reftable.git");
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--ref-format=reftable",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+    );
+    git(&bare, &["update-ref", "refs/remotes/origin/main", "main"]);
+    let tree = git(&bare, &["rev-parse", "main^{tree}"]);
+    let private = git(
+        &bare,
+        &["commit-tree", tree.trim(), "-p", "main", "-m", "private"],
+    );
+    git(&bare, &["update-ref", "--no-deref", "HEAD", private.trim()]);
+
+    let report = check(&bare, RepoKind::Bare);
+    let f = finding(&report, FindingKind::DetachedHead);
+    assert_eq!(f.message, "Detached HEAD has 1 commit on no branch");
+    assert_eq!(kinds(&report), vec![FindingKind::DetachedHead]);
+}
