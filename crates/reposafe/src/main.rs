@@ -1,1 +1,313 @@
-fn main() {}
+use std::io::{IsTerminal, Write};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use anstyle::{AnsiColor, Style};
+use clap::Parser;
+use reposafe_core::{Git, Level, RepoReport, ScanEvent, ScanOptions, WalkError, WalkOptions};
+use serde_json::json;
+use tracing_subscriber::EnvFilter;
+
+const SCHEMA_VERSION: u32 = 1;
+
+const EXIT_SAFE: u8 = 0;
+const EXIT_AT_RISK: u8 = 1;
+const EXIT_NOT_VERIFIED: u8 = 2;
+const EXIT_ERROR: u8 = 3;
+
+/// Find Git repositories holding work that exists only on this disk.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Cli {
+    /// Folders to scan for repositories
+    #[arg(required = true, value_name = "ROOT")]
+    roots: Vec<PathBuf>,
+
+    /// List safe repos too
+    #[arg(long)]
+    all: bool,
+
+    /// Print a JSON report instead of text
+    #[arg(long)]
+    json: bool,
+
+    /// Descend into other filesystems mounted below a root
+    #[arg(long)]
+    cross_filesystems: bool,
+
+    /// Repos to check at once [default: one per CPU]
+    #[arg(short, long, value_name = "N")]
+    jobs: Option<NonZeroUsize>,
+
+    /// Log debug output to stderr (-vv for trace). REPOSAFE_LOG sets filters instead.
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    verbose: u8,
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::from(if err.use_stderr() { EXIT_ERROR } else { 0 });
+        }
+    };
+    init_logging(cli.verbose);
+    match run(&cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+fn init_logging(verbose: u8) {
+    let filter = match std::env::var("REPOSAFE_LOG") {
+        Ok(filter) => EnvFilter::new(filter),
+        Err(_) => EnvFilter::new(match verbose {
+            0 => "error",
+            1 => "reposafe=debug,reposafe_core=debug",
+            _ => "reposafe=trace,reposafe_core=trace",
+        }),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+        .init();
+}
+
+struct Outcome {
+    reports: Vec<RepoReport>,
+    walk_errors: Vec<WalkError>,
+    elapsed: Duration,
+}
+
+fn run(cli: &Cli) -> Result<u8, String> {
+    let git = Git::detect().map_err(|e| e.to_string())?;
+    tracing::debug!(version = %git.version(), "found git");
+
+    let mut roots = Vec::new();
+    for root in &cli.roots {
+        let path =
+            dunce::canonicalize(root).map_err(|e| format!("can't scan {}: {e}", root.display()))?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", root.display()));
+        }
+        roots.push(path);
+    }
+
+    let options = ScanOptions {
+        roots: roots.clone(),
+        walk: WalkOptions {
+            cross_filesystems: cli.cross_filesystems,
+            ..WalkOptions::default()
+        },
+        workers: cli.jobs.map_or(0, NonZeroUsize::get),
+    };
+    let outcome = collect(reposafe_core::scan(git.clone(), options));
+    let code = exit_code(&outcome);
+
+    if cli.json {
+        print_json(&git, &roots, &outcome, code);
+    } else {
+        print_text(cli.all, &outcome).map_err(|e| e.to_string())?;
+    }
+    Ok(code)
+}
+
+fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
+    let start = Instant::now();
+    let mut progress = Progress::new();
+    let mut reports = Vec::new();
+    let mut walk_errors = Vec::new();
+    for event in events {
+        match event {
+            ScanEvent::Found(_) => progress.found += 1,
+            ScanEvent::Checked(report) => {
+                progress.checked += 1;
+                reports.push(report);
+            }
+            ScanEvent::WalkError(error) => walk_errors.push(error),
+        }
+        progress.draw(false);
+    }
+    progress.clear();
+    reports.sort_by(|a, b| a.path.cmp(&b.path));
+    walk_errors.sort_by(|a, b| a.path.cmp(&b.path));
+    Outcome {
+        reports,
+        walk_errors,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// A live count on stderr, shown only when stderr is a terminal.
+struct Progress {
+    enabled: bool,
+    found: usize,
+    checked: usize,
+    last: Option<Instant>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            enabled: std::io::stderr().is_terminal(),
+            found: 0,
+            checked: 0,
+            last: None,
+        }
+    }
+
+    fn draw(&mut self, force: bool) {
+        if !self.enabled || (!force && self.last.is_some_and(|t| t.elapsed().as_millis() < 100)) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        eprint!(
+            "\r\x1b[2KScanning: {} repos found, {} checked",
+            self.found, self.checked
+        );
+    }
+
+    fn clear(&self) {
+        if self.enabled && self.last.is_some() {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
+fn exit_code(outcome: &Outcome) -> u8 {
+    let worst = outcome.reports.iter().map(|r| r.verdict).max();
+    if worst == Some(Level::AtRisk) {
+        EXIT_AT_RISK
+    } else if worst == Some(Level::NotVerified) || !outcome.walk_errors.is_empty() {
+        EXIT_NOT_VERIFIED
+    } else {
+        EXIT_SAFE
+    }
+}
+
+fn style(level: Level) -> Style {
+    let color = match level {
+        Level::AtRisk => AnsiColor::Red,
+        Level::NotVerified => AnsiColor::Yellow,
+        Level::Review => AnsiColor::Cyan,
+        Level::Acknowledged => AnsiColor::BrightBlack,
+        Level::Safe => AnsiColor::Green,
+    };
+    Style::new().fg_color(Some(color.into()))
+}
+
+fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
+    let mut out = anstream::stdout().lock();
+    let bold = Style::new().bold();
+    let dim = Style::new().dimmed();
+    for report in &outcome.reports {
+        if report.verdict == Level::Safe && !all {
+            continue;
+        }
+        let s = style(report.verdict);
+        write!(out, "{bold}{}{bold:#}", report.path.display())?;
+        if let Some(branch) = &report.branch {
+            write!(out, " ({branch})")?;
+        }
+        writeln!(out, ": {s}{}{s:#}", report.verdict)?;
+        for finding in &report.findings {
+            let s = style(finding.effective_level());
+            let mut lines = finding.message.lines();
+            write!(
+                out,
+                "  {s}{:<12}{s:#} {:<12} {}",
+                finding.effective_level().label(),
+                finding.kind.as_str(),
+                lines.next().unwrap_or_default()
+            )?;
+            if let Some(evidence) = &finding.evidence {
+                write!(out, "  {dim}$ {evidence}{dim:#}")?;
+            }
+            writeln!(out)?;
+            for line in lines {
+                writeln!(out, "  {:<12} {:<12} {line}", "", "")?;
+            }
+            if let Some(reason) = &finding.acknowledged {
+                writeln!(out, "  {:<12} {:<12} acknowledged: {reason}", "", "")?;
+            }
+        }
+    }
+    for error in &outcome.walk_errors {
+        let s = style(Level::NotVerified);
+        writeln!(out, "{s}couldn't read{s:#} {}", error.message)?;
+    }
+
+    let count = |level| {
+        outcome
+            .reports
+            .iter()
+            .filter(|r| r.verdict == level)
+            .count()
+    };
+    let n = outcome.reports.len();
+    write!(
+        out,
+        "{bold}Scanned {n} {} in {:.1}s:{bold:#} ",
+        if n == 1 { "repo" } else { "repos" },
+        outcome.elapsed.as_secs_f64()
+    )?;
+    let parts: Vec<String> = Level::ALL_WORST_FIRST
+        .iter()
+        .map(|&level| {
+            let s = style(level);
+            format!("{s}{} {}{s:#}", count(level), level.label())
+        })
+        .collect();
+    write!(out, "{}", parts.join(", "))?;
+    if !outcome.walk_errors.is_empty() {
+        let e = outcome.walk_errors.len();
+        write!(
+            out,
+            "; {e} {} couldn't be read",
+            if e == 1 { "folder" } else { "folders" }
+        )?;
+    }
+    writeln!(out)
+}
+
+fn print_json(git: &Git, roots: &[PathBuf], outcome: &Outcome, code: u8) {
+    let count = |level| {
+        outcome
+            .reports
+            .iter()
+            .filter(|r| r.verdict == level)
+            .count()
+    };
+    let report = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "gitVersion": git.version().to_string(),
+        "roots": roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>(),
+        "summary": {
+            "repos": outcome.reports.len(),
+            "atRisk": count(Level::AtRisk),
+            "notVerified": count(Level::NotVerified),
+            "review": count(Level::Review),
+            "acknowledged": count(Level::Acknowledged),
+            "safe": count(Level::Safe),
+            "walkErrors": outcome.walk_errors.len(),
+        },
+        "exitCode": code,
+        "repos": outcome.reports,
+        "walkErrors": outcome.walk_errors,
+        "stats": {
+            "elapsedMs": outcome.elapsed.as_millis() as u64,
+            "gitCalls": git.calls(),
+        },
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("report serializes")
+    );
+}

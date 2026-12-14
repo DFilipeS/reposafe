@@ -5,3 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
+clap = { version = "4.6.10", features = ["derive"] }
+crossbeam-channel = "0.5.17"
+dunce = "1.0.5"
+reposafe-core = { version = "0.1.0", path = "../reposafe-core" }
+serde_json = "1.0.157"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+reposafe-core = { path = "../reposafe-core", features = ["fixture"] }
