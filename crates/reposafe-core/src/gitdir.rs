@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::model::{RepoKind, RepoLocation};
 
@@ -9,6 +9,8 @@ use crate::model::{RepoKind, RepoLocation};
 pub(crate) struct GitDirs {
     /// This working tree's own folder: HEAD, index and in-progress operations.
     pub git_dir: PathBuf,
+    /// The folder shared by all linked worktrees: objects, refs, config and LFS files.
+    pub common_dir: PathBuf,
 }
 
 impl GitDirs {
@@ -27,7 +29,14 @@ impl GitDirs {
                 path.join(target.trim())
             }
         };
-        Ok(Self { git_dir })
+        let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+            Ok(rel) => git_dir.join(rel.trim_end()),
+            Err(_) => git_dir.clone(),
+        };
+        Ok(Self {
+            git_dir,
+            common_dir,
+        })
     }
 
     /// Operations Git stopped in the middle of, from the marker files it leaves.
@@ -47,5 +56,14 @@ impl GitDirs {
             .collect();
         found.dedup();
         found
+    }
+
+    /// Git LFS keeps its files in `lfs` in the git dir, and `.gitattributes` routes paths to it.
+    pub fn uses_lfs(&self, worktree: Option<&Path>) -> bool {
+        self.common_dir.join("lfs").is_dir()
+            || worktree.is_some_and(|w| {
+                fs::read_to_string(w.join(".gitattributes"))
+                    .is_ok_and(|text| text.contains("filter=lfs"))
+            })
     }
 }

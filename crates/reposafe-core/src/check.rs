@@ -59,6 +59,17 @@ fn run_checks(
 
     if let Some(dirs) = &dirs {
         findings.extend(operation_findings(dirs));
+        let worktree = (location.kind != RepoKind::Bare).then_some(path.as_path());
+        if dirs.uses_lfs(worktree) {
+            findings.push(
+                Finding::new(
+                    FindingKind::Lfs,
+                    Level::NotVerified,
+                    "Uses Git LFS; reposafe v1 doesn't check that LFS files were pushed",
+                )
+                .evidence("git lfs status"),
+            );
+        }
     }
 
     let remotes = config.remotes();

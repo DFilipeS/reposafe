@@ -691,3 +691,46 @@ fn remote_on_another_filesystem_is_not_flagged() {
     git(&repo, &["push", "-q", "usb", "main"]);
     assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
 }
+
+#[test]
+fn repos_using_git_lfs_are_not_verified() {
+    let fx = Fixture::new();
+    let by_attributes = fx.repo("lfs-attributes");
+    write(
+        &by_attributes,
+        ".gitattributes",
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    git(&by_attributes, &["add", ".gitattributes"]);
+    git(&by_attributes, &["commit", "-q", "-m", "lfs"]);
+    git(&by_attributes, &["push", "-q"]);
+    let by_store = fx.repo("lfs-store");
+    fs::create_dir_all(by_store.join(".git/lfs/objects")).unwrap();
+    let bare = fx.scan_root.join("lfs-bare.git");
+    git(
+        &fx.scan_root,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &bare,
+        &["remote", "add", "origin", "https://example.invalid/x.git"],
+    );
+    fs::create_dir_all(bare.join("lfs/objects")).unwrap();
+
+    for (repo, kind) in [
+        (&by_attributes, RepoKind::WorkTree),
+        (&by_store, RepoKind::WorkTree),
+        (&bare, RepoKind::Bare),
+    ] {
+        let report = check(repo, kind);
+        let f = finding(&report, FindingKind::Lfs);
+        assert_eq!(f.level, Level::NotVerified);
+        assert_eq!(
+            f.message,
+            "Uses Git LFS; reposafe v1 doesn't check that LFS files were pushed"
+        );
+        assert_eq!(f.evidence.as_deref(), Some("git lfs status"));
+        assert_eq!(kinds(&report), vec![FindingKind::Lfs], "{}", repo.display());
+        assert_eq!(report.verdict, Level::NotVerified);
+    }
+}
