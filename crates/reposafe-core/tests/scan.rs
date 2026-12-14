@@ -393,6 +393,7 @@ fn nested_repo_reached_through_another_filesystem_stays_in_the_parents_untracked
     assert_eq!(reports[0].findings[0].details, vec!["mnt/returned/"]);
 }
 
+#[cfg(unix)]
 /// An `app` repo with a pushed submodule at `sub`, checked out from the pushed repo `lib`.
 fn app_with_submodule(fx: &Fixture) -> PathBuf {
     let lib = fx.repo("lib");
@@ -414,6 +415,7 @@ fn app_with_submodule(fx: &Fixture) -> PathBuf {
     app
 }
 
+#[cfg(unix)]
 fn scan_one(root: &Path) -> Vec<RepoReport> {
     scan_all(&[root.to_path_buf()])
 }
