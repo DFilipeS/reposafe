@@ -342,7 +342,7 @@ enum Waited {
 }
 
 /// Runs `cmd` and returns its output, or `None` after killing it when `timeout` passes first.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
     spawn_watched(cmd, Some(timeout), &Cancel::default()).map(|w| match w {
         Waited::Done(output) => Some(output),
