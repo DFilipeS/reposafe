@@ -1119,3 +1119,26 @@ fn hidden_loss_of_the_owner_execute_bit_is_a_change() {
         vec!["x"]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_symlink_retarget_is_found_when_core_symlinks_is_false() {
+    let fx = Fixture::new();
+    let repo = fx.repo("symlinks-off");
+    write(&repo, "x", "y");
+    write(&repo, "y", "target\n");
+    std::os::unix::fs::symlink("y", repo.join("s")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "s"]);
+    git(&repo, &["push", "-q"]);
+    git(&repo, &["config", "core.symlinks", "false"]);
+    git(&repo, &["update-index", "--assume-unchanged", "s"]);
+    fs::remove_file(repo.join("s")).unwrap();
+    std::os::unix::fs::symlink("x", repo.join("s")).unwrap();
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::HiddenChanges).details,
+        vec!["s"]
+    );
+}

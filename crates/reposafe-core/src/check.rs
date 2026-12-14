@@ -304,16 +304,22 @@ fn hidden_changes(
             }
             continue;
         }
-        if mode == b"120000" && symlinks {
-            match (meta.file_type().is_symlink(), link_target(&full)) {
-                (true, Ok(target)) => links.push((file, oid, target)),
-                (true, Err(err)) => changed.push(format!("{} (couldn't read: {err})", name())),
-                (false, _) => changed.push(name()),
+        if mode == b"120000" {
+            // An actual symlink is compared by its target. With core.symlinks off, Git keeps a
+            // symlink as a plain file holding the target, which hashing compares.
+            if meta.file_type().is_symlink() {
+                match link_target(&full) {
+                    Ok(target) => links.push((file, oid, target)),
+                    Err(err) => changed.push(format!("{} (couldn't read: {err})", name())),
+                }
+            } else if meta.is_file() && !symlinks {
+                to_hash.push((file, oid));
+            } else {
+                changed.push(name());
             }
             continue;
         }
-        let is_file = meta.is_file() || (mode == b"120000" && !meta.is_dir());
-        if !is_file || exec_bit_differs(&meta, mode, filemode) {
+        if !meta.is_file() || exec_bit_differs(&meta, mode, filemode) {
             changed.push(name());
         } else {
             to_hash.push((file, oid));
