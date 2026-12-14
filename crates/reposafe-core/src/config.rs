@@ -59,6 +59,19 @@ impl RepoConfig {
             .map(|(_, _, v)| v.as_str())
     }
 
+    /// Whether this is a partial clone, whose missing objects Git fetches when asked for them.
+    pub fn is_partial_clone(&self) -> bool {
+        self.entries.iter().any(|(_, key, value)| {
+            key == "extensions.partialclone"
+                || (key.starts_with("remote.")
+                    && key.ends_with(".promisor")
+                    && !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0"
+                    ))
+        })
+    }
+
     /// A boolean setting, read as Git reads it, or `default` when unset or unclear.
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
         match self.get(key).map(str::to_ascii_lowercase).as_deref() {

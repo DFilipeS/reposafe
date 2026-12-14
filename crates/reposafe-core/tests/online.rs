@@ -504,3 +504,95 @@ fn only_the_push_urls_server_counts_as_pushed() {
         assert_eq!(check(&repo).findings, vec![]);
     });
 }
+
+/// A `--filter=blob:none` clone of a server that then gets a commit this clone lacks, with an
+/// unpushed local commit so the scan has history to trace.
+fn partial_clone(fx: &Fixture) -> (PathBuf, String) {
+    let source = fx.repo("partial-src");
+    let bare = fx.remotes.join("partial-src.git");
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let url = format!(
+        "file:///{}",
+        bare.to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let clone = fx.scan_root.join("partial");
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    commit(&source, "theirs.txt");
+    git(&source, &["push", "-q"]);
+    let theirs = git(&source, &["rev-parse", "HEAD"]).trim().to_string();
+    commit(&clone, "mine.txt");
+    (clone, theirs)
+}
+
+fn has_object(repo: &Path, oid: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["cat-file", "-e", oid])
+        .current_dir(repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_scan_never_fetches_missing_objects_into_a_partial_clone() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let (clone, theirs) = partial_clone(&fx);
+        assert!(!has_object(&clone, &theirs));
+        let report = check(&clone);
+        assert!(
+            !has_object(&clone, &theirs),
+            "the scan fetched {theirs} into the repo: {:#?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ServerCommitsMissing),
+            "{:#?}",
+            report.findings
+        );
+    });
+}
+
+#[test]
+fn partial_clones_are_not_verified_with_git_that_cant_stop_lazy_fetches() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let (clone, theirs) = partial_clone(&fx);
+        let git_ = Git::detect()
+            .unwrap()
+            .assume_version(reposafe_core::GitVersion(2, 44, 0));
+        let report = check_repo(
+            &git_,
+            &Network::new(git_.clone(), NetworkOptions::default()),
+            RepoLocation {
+                path: clone.clone(),
+                kind: RepoKind::WorkTree,
+            },
+        );
+        assert!(!has_object(&clone, &theirs));
+        assert_eq!(
+            summary(&report),
+            vec![
+                (FindingKind::LocalRemote, Level::AtRisk),
+                (FindingKind::Unreadable, Level::NotVerified)
+            ]
+        );
+    });
+}

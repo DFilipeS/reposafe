@@ -407,8 +407,25 @@ fn run_checks(
                 .evidence("git log -g --oneline refs/stash"),
         );
     }
+    // Older Git can't stop a partial clone from fetching the objects history checks read.
+    let lazy_fetches = config.is_partial_clone() && !git.version().stops_lazy_fetch();
+    if lazy_fetches && !remotes.is_empty() {
+        tracing::warn!(repo = ?path, version = %git.version(), "partial clone needs Git 2.45");
+        findings.push(
+            Finding::new(
+                FindingKind::Unreadable,
+                Level::NotVerified,
+                format!(
+                    "Partial clone: checking what was pushed needs Git 2.45 or later, so it \
+                     doesn't fetch missing objects; this is Git {}",
+                    git.version()
+                ),
+            )
+            .evidence("git config extensions.partialClone"),
+        );
+    }
     let mut to_check = None;
-    if let Some(refs) = refs.filter(|_| !remotes.is_empty()) {
+    if let Some(refs) = refs.filter(|_| !remotes.is_empty() && !lazy_fetches) {
         let detached_head = match is_bare {
             true => bare_detached_head(git, path)?,
             false => detached_head,
@@ -441,7 +458,7 @@ fn run_checks(
             orphan_heads,
             after,
         });
-    } else {
+    } else if remotes.is_empty() {
         findings.push(
             Finding::new(
                 FindingKind::NoRemote,

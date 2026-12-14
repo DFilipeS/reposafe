@@ -51,6 +51,11 @@ impl GitVersion {
     pub fn worktree_list_nul(self) -> bool {
         self >= GitVersion(2, 36, 0)
     }
+
+    /// `GIT_NO_LAZY_FETCH` stops a partial clone from fetching missing objects from Git 2.45 on.
+    pub fn stops_lazy_fetch(self) -> bool {
+        self >= GitVersion(2, 45, 0)
+    }
 }
 
 /// A path Git printed, as raw bytes. Git for Windows prints UTF-8.
@@ -209,6 +214,8 @@ impl Git {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             // So can a legacy `info/grafts` file. Git for Windows opens `/dev/null` as `nul`.
             .env("GIT_GRAFT_FILE", "/dev/null")
+            // A partial clone would otherwise fetch the objects reposafe looks up.
+            .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .envs(call.env.iter().copied())
