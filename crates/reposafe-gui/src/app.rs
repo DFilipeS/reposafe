@@ -243,6 +243,8 @@ pub struct ReposafeApp {
     filter: Entity<InputState>,
     git: Result<Git, String>,
     settings: Settings,
+    /// Why the settings didn't load. Acknowledgements are then never saved anywhere.
+    settings_error: Option<String>,
     /// Problems with the settings or the last action, shown until dismissed.
     errors: Vec<String>,
     roots: Vec<PathBuf>,
@@ -259,11 +261,15 @@ pub struct ReposafeApp {
 impl ReposafeApp {
     pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut errors = Vec::new();
+        let mut settings_error = None;
         let settings = match Settings::load(startup.config.as_deref()) {
             Ok(settings) => settings,
             Err(err) => {
                 tracing::error!(%err, "couldn't load settings");
-                errors.push(format!("Settings not loaded, using defaults: {err}"));
+                errors.push(format!(
+                    "Settings not loaded, using defaults. Acknowledging is off until this is fixed: {err}"
+                ));
+                settings_error = Some(err.to_string());
                 Settings::default()
             }
         };
@@ -310,6 +316,7 @@ impl ReposafeApp {
             filter,
             git,
             settings,
+            settings_error,
             errors,
             roots,
             added_roots: Vec::new(),
@@ -351,9 +358,19 @@ impl ReposafeApp {
             .collect()
     }
 
-    /// The file acknowledgements are written to.
-    fn config_file(&self) -> Option<PathBuf> {
-        self.settings.file.clone().or_else(settings::default_path)
+    /// The file acknowledgements are written to: the one the settings came from, or the default
+    /// file when there was none yet. Never another file when the settings didn't load.
+    pub fn config_file(&self) -> Result<PathBuf, String> {
+        if let Some(err) = &self.settings_error {
+            return Err(format!(
+                "Can't save acknowledgements: the settings didn't load. {err}"
+            ));
+        }
+        self.settings.file.clone().or_else(settings::default_path).ok_or_else(|| {
+            "No config file to write to: the OS doesn't name a config folder. Start reposafe-gui \
+             with --config FILE."
+                .into()
+        })
     }
 
     fn update_list<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut RepoList) -> R) -> R {
@@ -525,10 +542,7 @@ impl ReposafeApp {
         reason: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let config = self.config_file().ok_or(
-            "No config file to write to: the OS doesn't name a config folder. Start reposafe-gui \
-             with --config FILE.",
-        )?;
+        let config = self.config_file()?;
         self.update_list(cx, |list| list.acknowledge(&config, repo, kind, reason))
     }
 
@@ -663,8 +677,9 @@ impl ReposafeApp {
                 .join(" · ")
         };
         let config_text = match self.config_file() {
-            Some(file) => format!("Config: {}", display_path(&file)),
-            None => "No config file".into(),
+            Ok(file) => format!("Config: {}", display_path(&file)),
+            Err(_) if self.settings_error.is_some() => "Config didn't load".into(),
+            Err(_) => "No config file".into(),
         };
         h_flex()
             .id("header")

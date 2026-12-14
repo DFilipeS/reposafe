@@ -1,5 +1,6 @@
 //! Drives the real window over a scan of fixture repos.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::base::Root;
@@ -42,6 +43,18 @@ fn paths(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> Vec<String> {
             .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
     })
+}
+
+async fn scanned(cx: &mut TestAppContext, window: WindowHandle<Root>, app: &Entity<ReposafeApp>) {
+    let app = app.clone();
+    cx.wait_for(window.into(), Duration::from_secs(60), move |_, cx| {
+        app.read(cx).repos(cx).state() == ScanState::Finished
+    })
+    .await;
+}
+
+fn first_path(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> PathBuf {
+    app.read_with(cx, |app, cx| app.repos(cx).row(0).unwrap().path.clone())
 }
 
 #[gpui_kit::test]
@@ -158,4 +171,34 @@ async fn an_unreadable_root_is_never_shown_as_safe(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_config_that_did_not_load_blocks_acknowledging(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let dirty = fx.repo("dirty");
+    write(&dirty, "notes.txt", "only here\n");
+    let missing = fx.remotes.join("missing.toml");
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(missing.clone()),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    scanned(cx, window, &app).await;
+    let repo = first_path(&app, cx);
+    let err = app
+        .update(cx, |app, cx| {
+            app.acknowledge(&repo, FindingKind::Untracked, "fine", cx)
+        })
+        .unwrap_err();
+    assert!(err.contains("missing.toml"), "{err}");
+    assert!(!missing.exists());
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.repos(cx).report(&repo).unwrap().verdict, Level::AtRisk);
+        assert!(app.errors().iter().any(|e| e.contains("missing.toml")));
+        assert!(app.config_file().is_err());
+    });
 }
