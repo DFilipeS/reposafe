@@ -170,7 +170,7 @@ fn run_checks(
         detached_head = status.detached_head();
         findings.extend(status.findings());
         if let Some(dirs) = &dirs {
-            findings.extend(hidden_changes(git, path, dirs, &config, &no_repo_filters)?);
+            findings.extend(index_findings(git, path, dirs, &config, &no_repo_filters)?);
         }
     } else {
         detached_head = None;
@@ -259,25 +259,30 @@ fn run_checks(
     Ok((branch, findings))
 }
 
-/// Files marked skip-worktree or assume-unchanged whose content differs from the index.
+/// Work `git status` doesn't show, found from the index: files marked skip-worktree or
+/// assume-unchanged whose content differs from the index, and files inside submodule folders
+/// that hold no repo.
 ///
-/// Git hides these edits from `status`. Staged differences from HEAD still show there, so
-/// comparing with the index is enough. Costs no git call unless the index has such marks.
-fn hidden_changes(
+/// Staged differences from HEAD still show in status, so comparing with the index is enough.
+/// Costs no git call unless the index has such marks or a submodule.
+fn index_findings(
     git: &Git,
     path: &Path,
     dirs: &GitDirs,
     config: &RepoConfig,
     no_repo_filters: &[String],
-) -> Result<Option<Finding>, GitError> {
-    if !index::may_hide_changes(&dirs.git_dir.join("index"), config.hash_len()) {
-        return Ok(None);
+) -> Result<Vec<Finding>, GitError> {
+    let mut findings = Vec::new();
+    if !index::needs_listing(&dirs.git_dir.join("index"), config.hash_len()) {
+        return Ok(findings);
     }
     let out = git.run(path, ["ls-files", "-v", "-s", "-z"])?;
     let symlinks = config.get_bool("core.symlinks", true);
     let filemode = config.get_bool("core.filemode", true);
     let sparse = config.get_bool("core.sparsecheckout", false);
     let mut changed: Vec<String> = Vec::new();
+    // Submodule folders holding files but no repo, which neither status nor a scan sees.
+    let mut gitlink_work: Vec<String> = Vec::new();
     // Regular files whose content is compared by hashing them, and symlinks by their target.
     let mut to_hash: Vec<(&[u8], &[u8])> = Vec::new();
     let mut links: Vec<(&[u8], &[u8], Vec<u8>)> = Vec::new();
@@ -296,6 +301,12 @@ fn hidden_changes(
         };
         let skip_worktree = tag == b"S";
         let hidden = skip_worktree || tag.iter().all(u8::is_ascii_lowercase);
+        if mode == b"160000"
+            && stage == b"0"
+            && let Some(entry) = files_outside_any_repo(&path.join(path_from_bytes(file)), file)
+        {
+            gitlink_work.push(entry);
+        }
         if !hidden || stage != b"0" {
             continue;
         }
@@ -382,22 +393,47 @@ fn hidden_changes(
             }
         }
     }
-    if changed.is_empty() {
-        return Ok(None);
+    if !gitlink_work.is_empty() {
+        let message = match gitlink_work.len() {
+            1 => "1 submodule folder holds files outside any repo".to_string(),
+            n => format!("{n} submodule folders hold files outside any repo"),
+        };
+        findings.push(
+            Finding::new(FindingKind::Untracked, Level::AtRisk, message)
+                .details(gitlink_work)
+                .evidence("git submodule status"),
+        );
     }
-    changed.sort();
-    let message = format!(
-        "{} with changes Git is told to ignore (skip-worktree or assume-unchanged)",
-        match changed.len() {
-            1 => "1 file".to_string(),
-            n => format!("{n} files"),
-        }
-    );
-    Ok(Some(
-        Finding::new(FindingKind::HiddenChanges, Level::AtRisk, message)
-            .details(changed)
-            .evidence("git ls-files -v"),
-    ))
+    if !changed.is_empty() {
+        changed.sort();
+        let message = format!(
+            "{} with changes Git is told to ignore (skip-worktree or assume-unchanged)",
+            match changed.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            }
+        );
+        findings.push(
+            Finding::new(FindingKind::HiddenChanges, Level::AtRisk, message)
+                .details(changed)
+                .evidence("git ls-files -v"),
+        );
+    }
+    Ok(findings)
+}
+
+/// A submodule folder with files in it but no repo: Git shows nothing there, and the scan finds
+/// no repo to check, so the files are reported. A folder that can't be read counts as holding
+/// files.
+fn files_outside_any_repo(folder: &Path, file: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(file).into_owned();
+    if !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) || folder.join(".git").exists() {
+        return None;
+    }
+    match std::fs::read_dir(folder) {
+        Ok(mut entries) => entries.next().is_some().then_some(name),
+        Err(err) => Some(format!("{name} (couldn't read: {err})")),
+    }
 }
 
 /// Linked worktree entries in this repo that no working tree uses any more, such as one whose

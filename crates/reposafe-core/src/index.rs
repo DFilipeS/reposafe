@@ -1,15 +1,16 @@
-//! Reads the index file directly, so repos with no hidden files cost no git call.
+//! Reads the index file directly, so repos with no hidden files or submodules cost no git call.
 
 use std::path::Path;
 
 const ASSUME_UNCHANGED: u16 = 0x8000;
 const EXTENDED: u16 = 0x4000;
 const SKIP_WORKTREE: u16 = 0x4000;
+const GITLINK: u32 = 0o160000;
 
-/// Whether any index entry might be marked assume-unchanged or skip-worktree.
+/// Whether any index entry might be marked assume-unchanged or skip-worktree, or be a gitlink.
 ///
 /// Answers yes when it can't tell, such as for a split index, so the caller asks Git.
-pub(crate) fn may_hide_changes(index: &Path, hash_len: usize) -> bool {
+pub(crate) fn needs_listing(index: &Path, hash_len: usize) -> bool {
     match std::fs::read(index) {
         Ok(data) => scan(&data, hash_len).unwrap_or(true),
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
@@ -28,7 +29,7 @@ fn scan(data: &[u8], hash_len: usize) -> Option<bool> {
         // ctime, mtime, dev, ino, mode, uid, gid, size: 40 bytes, then the object ID.
         let flags_at = pos + 40 + hash_len;
         let flags = be16(data, flags_at)?;
-        if flags & ASSUME_UNCHANGED != 0 {
+        if flags & ASSUME_UNCHANGED != 0 || be32(data, start + 24)? == GITLINK {
             return Some(true);
         }
         let mut path_at = flags_at + 2;

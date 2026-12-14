@@ -1361,3 +1361,31 @@ fn a_worktree_entry_without_its_gitdir_file_is_still_checked() {
         "Unlinked worktree no-gitdir-drop has 1 commit on no branch"
     );
 }
+
+#[test]
+fn files_in_a_gitlink_folder_without_a_repo_are_at_risk() {
+    let fx = Fixture::new();
+    let other = fx.repo("gitlink-source");
+    let oid = git(&other, &["rev-parse", "HEAD"]);
+    let info = format!("160000,{},sub", oid.trim());
+    for (name, hide) in [("gitlink-plain", false), ("gitlink-hidden", true)] {
+        let repo = fx.repo(name);
+        git(&repo, &["update-index", "--add", "--cacheinfo", &info]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["push", "-q"]);
+        if hide {
+            git(&repo, &["update-index", "--assume-unchanged", "sub"]);
+        }
+        write(&repo, "sub/draft", "private\n");
+
+        let report = check(&repo, RepoKind::WorkTree);
+        let f = finding(&report, FindingKind::Untracked);
+        assert_eq!(f.level, Level::AtRisk, "{name}");
+        assert_eq!(
+            f.message, "1 submodule folder holds files outside any repo",
+            "{name}"
+        );
+        assert_eq!(f.details, vec!["sub"], "{name}");
+        assert_eq!(kinds(&report), vec![FindingKind::Untracked], "{name}");
+    }
+}
