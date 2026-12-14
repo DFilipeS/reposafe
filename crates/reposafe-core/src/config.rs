@@ -68,9 +68,11 @@ impl RepoConfig {
     }
 
     /// Whether this is a partial clone, whose missing objects Git fetches when asked for them.
+    /// Git treats a remote as a promisor when it has `promisor` set or a `partialclonefilter`.
     pub fn is_partial_clone(&self) -> bool {
         self.entries.iter().any(|(_, key, value)| {
             key == "extensions.partialclone"
+                || (key.starts_with("remote.") && key.ends_with(".partialclonefilter"))
                 || (key.starts_with("remote.")
                     && key.ends_with(".promisor")
                     && !matches!(

@@ -588,7 +588,8 @@ fn partial_clones_are_not_verified_with_git_that_cant_stop_lazy_fetches() {
         let (clone, theirs) = partial_clone(&fx);
         let git_ = Git::detect()
             .unwrap()
-            .assume_version(reposafe_core::GitVersion(2, 44, 0));
+            .assume_version(reposafe_core::GitVersion(2, 44, 0))
+            .without_no_lazy_fetch();
         let report = check_repo(
             &git_,
             &Network::new(git_.clone(), NetworkOptions::default()),
@@ -796,54 +797,66 @@ fn a_remote_url_that_isnt_utf8_is_at_risk() {
     });
 }
 
+/// A `--filter=tree:0 --no-checkout` clone and its HEAD tree, which the clone lacks. With
+/// `filter_only`, the remote keeps only `partialclonefilter`, which Git still reads as a
+/// promisor.
+fn treeless_clone(fx: &Fixture, filter_only: bool) -> (PathBuf, String) {
+    let source = fx.repo("tree-src");
+    commit(&source, "more.txt");
+    git(&source, &["push", "-q"]);
+    let bare = fx.remotes.join("tree-src.git");
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = fx.scan_root.join("treeless");
+    git(
+        &fx.scan_root,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--no-tags",
+            "--filter=tree:0",
+            &file_url(&bare),
+            clone.to_str().unwrap(),
+        ],
+    );
+    if filter_only {
+        git(&clone, &["config", "--unset", "remote.origin.promisor"]);
+    }
+    // Read from the commit itself: `rev-parse HEAD^{tree}` would fetch the tree to check it.
+    let commit = std::process::Command::new("git")
+        .args(["cat-file", "commit", "HEAD"])
+        .current_dir(&clone)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(commit.stdout).unwrap();
+    let tree = text.lines().next().unwrap().strip_prefix("tree ").unwrap();
+    assert!(!has_object(&clone, tree));
+    (clone, tree.to_string())
+}
+
+fn check_as(git_: &Git, path: &Path) -> RepoReport {
+    check_repo(
+        git_,
+        &Network::new(git_.clone(), NetworkOptions::default()),
+        RepoLocation {
+            path: path.to_path_buf(),
+            kind: RepoKind::WorkTree,
+        },
+    )
+}
+
 #[test]
 fn partial_clones_on_old_git_stop_before_any_call_that_reads_objects() {
     within(TEST_LIMIT, || {
         let fx = Fixture::new();
-        let source = fx.repo("tree-src");
-        commit(&source, "more.txt");
-        git(&source, &["push", "-q"]);
-        let bare = fx.remotes.join("tree-src.git");
-        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
-        let clone = fx.scan_root.join("treeless");
-        git(
-            &fx.scan_root,
-            &[
-                "clone",
-                "-q",
-                "--filter=tree:0",
-                "--no-checkout",
-                &file_url(&bare),
-                clone.to_str().unwrap(),
-            ],
-        );
-        // Read from the commit itself: `rev-parse HEAD^{tree}` would fetch the tree to check it.
-        let commit = std::process::Command::new("git")
-            .args(["cat-file", "commit", "HEAD"])
-            .current_dir(&clone)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .output()
-            .unwrap();
-        let tree = String::from_utf8(commit.stdout).unwrap();
-        let tree = tree
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("tree ")
-            .unwrap()
-            .to_string();
-        assert!(!has_object(&clone, &tree));
+        let (clone, tree) = treeless_clone(&fx, false);
         let git_ = Git::detect()
             .unwrap()
-            .assume_version(reposafe_core::GitVersion(2, 44, 0));
-        let report = check_repo(
-            &git_,
-            &Network::new(git_.clone(), NetworkOptions::default()),
-            RepoLocation {
-                path: clone.clone(),
-                kind: RepoKind::WorkTree,
-            },
-        );
+            .assume_version(reposafe_core::GitVersion(2, 44, 0))
+            .without_no_lazy_fetch();
+        let report = check_as(&git_, &clone);
         assert!(!has_object(&clone, &tree), "the scan fetched the HEAD tree");
         assert_eq!(
             summary(&report),
@@ -852,5 +865,40 @@ fn partial_clones_on_old_git_stop_before_any_call_that_reads_objects() {
                 (FindingKind::Unreadable, Level::NotVerified)
             ]
         );
+    });
+}
+
+#[test]
+fn a_remote_with_only_a_partial_clone_filter_is_a_partial_clone() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let (clone, tree) = treeless_clone(&fx, true);
+        let git_ = Git::detect()
+            .unwrap()
+            .assume_version(reposafe_core::GitVersion(2, 43, 0))
+            .without_no_lazy_fetch();
+        let report = check_as(&git_, &clone);
+        assert!(!has_object(&clone, &tree), "the scan fetched the HEAD tree");
+        assert_eq!(
+            summary(&report),
+            vec![
+                (FindingKind::LocalRemote, Level::AtRisk),
+                (FindingKind::Unreadable, Level::NotVerified)
+            ]
+        );
+    });
+}
+
+#[test]
+fn every_git_call_blocks_lazy_fetches_whatever_the_version() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let (clone, tree) = treeless_clone(&fx, true);
+        // Debian's Git 2.39 honors GIT_NO_LAZY_FETCH, backported.
+        let git_ = Git::detect()
+            .unwrap()
+            .assume_version(reposafe_core::GitVersion(2, 39, 5));
+        let _ = git_.run(&clone, ["cat-file", "-t", tree.as_str()]);
+        assert!(!has_object(&clone, &tree), "the call fetched the HEAD tree");
     });
 }

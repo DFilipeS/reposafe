@@ -52,7 +52,7 @@ impl GitVersion {
         self >= GitVersion(2, 36, 0)
     }
 
-    /// `GIT_NO_LAZY_FETCH` stops a partial clone from fetching missing objects from Git 2.45 on.
+    /// Upstream Git honors `GIT_NO_LAZY_FETCH` from 2.45 on; older Git may fetch missing objects.
     pub fn stops_lazy_fetch(self) -> bool {
         self >= GitVersion(2, 45, 0)
     }
@@ -123,6 +123,8 @@ impl GitError {
 pub struct Git {
     version: GitVersion,
     calls: Arc<AtomicU64>,
+    /// Sets `GIT_NO_LAZY_FETCH` on every call. Only fixtures turn it off.
+    no_lazy_fetch: bool,
 }
 
 impl Git {
@@ -131,6 +133,7 @@ impl Git {
         let mut git = Self {
             version: GitVersion(0, 0, 0),
             calls: Arc::default(),
+            no_lazy_fetch: true,
         };
         let out = git.exec(None, ["version"], Call::default())?;
         let text = String::from_utf8_lossy(&out).trim().to_string();
@@ -145,6 +148,14 @@ impl Git {
     /// Treats the installed Git as `version`, so tests can exercise fallbacks for older Git.
     pub fn assume_version(mut self, version: GitVersion) -> Self {
         self.version = version;
+        self
+    }
+
+    /// Leaves out `GIT_NO_LAZY_FETCH`, which upstream Git before 2.45 ignores, so tests can
+    /// reproduce such Git with a newer one.
+    #[cfg(feature = "fixture")]
+    pub fn without_no_lazy_fetch(mut self) -> Self {
+        self.no_lazy_fetch = false;
         self
     }
 
@@ -237,9 +248,9 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // A partial clone would otherwise fetch the objects reposafe looks up. Older Git ignores
-        // the variable; leaving it out then keeps `assume_version` true to that Git.
-        if self.version.stops_lazy_fetch() {
+        // A partial clone would otherwise fetch the objects reposafe looks up. Set it whatever
+        // the version: some distributions backport it, such as Debian's Git 2.39.
+        if self.no_lazy_fetch {
             cmd.env("GIT_NO_LAZY_FETCH", "1");
         }
         for var in REPO_OVERRIDE_VARS {
