@@ -177,6 +177,8 @@ impl Git {
             .env("GIT_OPTIONAL_LOCKS", "0")
             // `git replace` can make a commit's history look pushed; read the real objects.
             .env("GIT_NO_REPLACE_OBJECTS", "1")
+            // So can a legacy `info/grafts` file. Git for Windows opens `/dev/null` as `nul`.
+            .env("GIT_GRAFT_FILE", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .stdin(if input.is_some() {

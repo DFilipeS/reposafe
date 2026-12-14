@@ -223,8 +223,23 @@ fn run_checks(
             detached_head: detached_head.as_deref(),
             shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
         };
+        let shared_refs = check.shared_refs;
         let pushed = Pushed::offline(&refs);
         findings.extend(unpushed_findings(git, path, &refs, &pushed, check)?);
+        // reposafe reads history without grafts, but the file is local-only state.
+        if let Some(dirs) = dirs.as_ref().filter(|_| shared_refs)
+            && dirs.common_dir.join("info/grafts").exists()
+        {
+            findings.push(
+                Finding::new(
+                    FindingKind::UnpushedCommits,
+                    Level::AtRisk,
+                    "A legacy info/grafts file rewrites history here; git push doesn't send it",
+                )
+                .details(vec!["info/grafts".to_string()])
+                .evidence("git rev-parse --git-path info/grafts"),
+            );
+        }
     } else {
         findings.push(
             Finding::new(

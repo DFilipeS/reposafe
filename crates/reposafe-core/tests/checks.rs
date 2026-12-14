@@ -1185,3 +1185,31 @@ fn the_first_of_equally_long_push_rewrites_wins_as_in_git() {
     let f = finding(&report, FindingKind::LocalRemote);
     assert_eq!(f.details, vec![format!("{local}repo")]);
 }
+
+#[test]
+fn legacy_grafts_cant_hide_unpushed_commits() {
+    let fx = Fixture::new();
+    let repo = fx.repo("grafted");
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let private = git(&repo, &["commit-tree", tree.trim(), "-m", "private"]);
+    git(&repo, &["branch", "local", private.trim()]);
+    let main = git(&repo, &["rev-parse", "main"]);
+    write(
+        &repo,
+        ".git/info/grafts",
+        &format!("{} {}\n", main.trim(), private.trim()),
+    );
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let found = findings_of(&report, FindingKind::UnpushedCommits);
+    assert_eq!(found.len(), 2, "{:#?}", report.findings);
+    assert_eq!(
+        found[0].message,
+        "1 commit on branch local that no remote has"
+    );
+    assert_eq!(
+        found[1].message,
+        "A legacy info/grafts file rewrites history here; git push doesn't send it"
+    );
+    assert_eq!(found[1].level, Level::AtRisk);
+}
