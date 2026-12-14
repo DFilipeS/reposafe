@@ -170,6 +170,18 @@ impl RepoList {
         &self.walk_errors
     }
 
+    /// How many rows the table shows, and of how many repos; never suggests a partial scan
+    /// is complete.
+    pub fn row_count_label(&self) -> String {
+        let shown = self.rows.len();
+        let checked = self.checked();
+        if self.found > checked {
+            format!("Showing {shown} of {checked} checked, {} found", self.found)
+        } else {
+            format!("Showing {shown} of {checked}")
+        }
+    }
+
     /// How many repos have each verdict, ignoring the filter.
     pub fn count(&self, verdict: Level) -> usize {
         self.reports.iter().filter(|r| r.verdict == verdict).count()
@@ -461,6 +473,24 @@ mod tests {
         assert_eq!(paths(&list), ["/a", "/b"]);
         assert_eq!(list.row_of(Path::new("/b")), Some(1));
         assert_eq!(list.row_of(Path::new("/c")), None);
+    }
+
+    #[test]
+    fn the_row_count_says_when_repos_were_found_but_not_checked() {
+        let mut list = RepoList::new(Vec::new());
+        list.start_scan();
+        for path in ["/a", "/b", "/c"] {
+            list.apply(ScanEvent::Found(location(path)));
+        }
+        list.apply(ScanEvent::Checked(report("/a", None, &[AT_RISK])));
+        list.apply(ScanEvent::Checked(report("/b", None, &[])));
+        list.cancel_scan();
+        assert_eq!(list.row_count_label(), "Showing 2 of 2 checked, 3 found");
+        list.toggle_verdict(Level::AtRisk);
+        assert_eq!(list.row_count_label(), "Showing 1 of 2 checked, 3 found");
+
+        let done = scanned(vec![report("/a", None, &[]), report("/b", None, &[])]);
+        assert_eq!(done.row_count_label(), "Showing 2 of 2");
     }
 
     #[test]

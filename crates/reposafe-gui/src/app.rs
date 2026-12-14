@@ -775,8 +775,6 @@ impl ReposafeApp {
                     }))
             })
             .collect();
-        let shown = list.rows().len();
-        let total = list.checked();
         h_flex()
             .gap_2()
             .px_4()
@@ -799,7 +797,7 @@ impl ReposafeApp {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("Showing {shown} of {total}")),
+                    .child(list.row_count_label()),
             )
             .child(
                 div().w(px(260.)).child(
