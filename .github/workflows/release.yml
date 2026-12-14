@@ -6,7 +6,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: ["feat/v1-release"]
   workflow_dispatch:
 
 env:
