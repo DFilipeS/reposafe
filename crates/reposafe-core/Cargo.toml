@@ -22,3 +22,7 @@ fixture = ["dep:tempfile", "dep:dunce"]
 [dev-dependencies]
 reposafe-core = { path = ".", features = ["fixture"] }
 serde_json = "1.0.157"
+
+[[example]]
+name = "gen_fixtures"
+required-features = ["fixture"]
