@@ -392,3 +392,57 @@ fn nested_repo_reached_through_another_filesystem_stays_in_the_parents_untracked
     );
     assert_eq!(reports[0].findings[0].details, vec!["mnt/returned/"]);
 }
+
+/// An `app` repo with a pushed submodule at `sub`, checked out from the pushed repo `lib`.
+fn app_with_submodule(fx: &Fixture) -> PathBuf {
+    let lib = fx.repo("lib");
+    let app = fx.repo("app");
+    git(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&app, &["commit", "-q", "-m", "sub"]);
+    git(&app, &["push", "-q"]);
+    app
+}
+
+fn scan_one(root: &Path) -> Vec<RepoReport> {
+    scan_all(&[root.to_path_buf()])
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn submodule_checkout_on_another_filesystem_keeps_its_changes_on_the_parent() {
+    let fx = Fixture::new();
+    let app = app_with_submodule(&fx);
+    let sub = app.join("sub");
+    let saved = fx.remotes.join("sub-saved");
+    std::fs::rename(&sub, &saved).unwrap();
+    let Some(_mount) = TmpfsMount::new(&sub) else {
+        eprintln!("skipped: can't mount a tmpfs without a password");
+        return;
+    };
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(saved.join("."))
+        .arg(&sub)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    write(&sub, "draft", "private\n");
+
+    let reports = scan_one(&app);
+    assert_eq!(
+        summary(&reports),
+        vec![(app, RepoKind::WorkTree, vec![FindingKind::Unstaged])]
+    );
+    assert_eq!(reports[0].findings[0].details, vec!["sub"]);
+}

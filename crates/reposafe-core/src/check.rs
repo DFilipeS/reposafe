@@ -165,6 +165,12 @@ fn run_checks(
         status
             .untracked
             .retain(|p| !is_nested_repo(path, p, &options.walk));
+        // A submodule whose only changes are inside it reports them in its own scan, if any.
+        for sub in std::mem::take(&mut status.inside_submodules) {
+            if !child_scanned(path, &path.join(&sub), &options.walk) {
+                status.unstaged.push(sub);
+            }
+        }
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
@@ -677,10 +683,14 @@ fn unreadable(err: &GitError) -> Finding {
 /// walk wouldn't reach it, such as through another filesystem. That costs a few stats per
 /// nested repo.
 fn is_nested_repo(repo: &Path, untracked: &str, walk: &WalkOptions) -> bool {
-    let Some(dir) = untracked.strip_suffix('/').map(|d| repo.join(d)) else {
-        return false;
-    };
-    dir.join(".git").exists() && walk_reaches(&[repo.to_path_buf()], walk, &dir)
+    untracked
+        .strip_suffix('/')
+        .is_some_and(|dir| child_scanned(repo, &repo.join(dir), walk))
+}
+
+/// Whether the scan checks the repo at `dir` on its own: the walk must reach it.
+fn child_scanned(repo: &Path, dir: &Path, walk: &WalkOptions) -> bool {
+    dir.join(".git").exists() && walk_reaches(&[repo.to_path_buf()], walk, dir)
 }
 
 #[derive(Debug, Default)]
@@ -692,6 +702,8 @@ struct Status {
     unstaged: Vec<String>,
     conflicted: Vec<String>,
     untracked: Vec<String>,
+    /// Submodules whose only changes are inside their own checkout.
+    inside_submodules: Vec<String>,
     stashes: usize,
 }
 
@@ -728,11 +740,14 @@ impl Status {
                     if xy[0] != b'.' {
                         status.staged.push(path.to_string());
                     }
-                    // A submodule whose only changes are inside it reports them in its own scan.
                     let changes_only_inside_submodule =
                         sub.starts_with('S') && sub.as_bytes().get(1) == Some(&b'.');
-                    if xy.get(1).is_some_and(|y| *y != b'.') && !changes_only_inside_submodule {
-                        status.unstaged.push(path.to_string());
+                    if xy.get(1).is_some_and(|y| *y != b'.') {
+                        if changes_only_inside_submodule {
+                            status.inside_submodules.push(path.to_string());
+                        } else {
+                            status.unstaged.push(path.to_string());
+                        }
                     }
                     if tag == "2" {
                         records.next(); // the original path of a rename or copy
@@ -845,5 +860,6 @@ u UU N... 100644 100644 100644 100644 a b c both.txt\0\
 1 .M SC.. 160000 160000 160000 a b moved\0",
         );
         assert_eq!(status.unstaged, vec!["moved"]);
+        assert_eq!(status.inside_submodules, vec!["sub"]);
     }
 }
