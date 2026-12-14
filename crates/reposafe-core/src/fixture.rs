@@ -121,7 +121,8 @@ impl Fixture {
 
 /// A Git smart-HTTP server on 127.0.0.1 for this process, serving bare repos by absolute path
 /// through `git http-backend`. URLs under `/needs-password/` answer 401, like a server that wants a
-/// password.
+/// password. URLs under `/dumb/` serve the repo's files as they are, like a static web server
+/// that only speaks Git's dumb HTTP protocol.
 pub struct Server {
     base: String,
     advertisements: Mutex<HashMap<String, usize>>,
@@ -153,6 +154,11 @@ impl Server {
     /// The URL for the bare repo at `path`.
     pub fn url(&self, path: &Path) -> String {
         format!("{}{}", self.base, url_path(path))
+    }
+
+    /// A dumb-HTTP URL for the bare repo at `path`; run `git update-server-info` in it first.
+    pub fn dumb_url(&self, path: &Path) -> String {
+        format!("{}dumb/{}", self.base, url_path(path))
     }
 
     /// A URL for the bare repo at `path` that refuses every request with 401.
@@ -207,6 +213,29 @@ impl Server {
                 b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
             );
+        }
+        if let Some(file) = path.strip_prefix("/dumb/") {
+            let file = if cfg!(windows) {
+                PathBuf::from(file)
+            } else {
+                PathBuf::from(format!("/{file}"))
+            };
+            return match std::fs::read(&file) {
+                Ok(body) => {
+                    stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )?;
+                    stream.write_all(&body)
+                }
+                Err(_) => stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            };
         }
         let Some((repo, service)) = ["/info/refs", "/git-upload-pack"]
             .iter()

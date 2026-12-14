@@ -183,8 +183,10 @@ fn remote_findings(
                                     FindingKind::UnpushedCommits,
                                     Level::NotVerified,
                                     format!(
-                                        "Remote {} is a shallow repo, so older commits may be \
-                                         only on this disk",
+                                        "Remote {} didn't show it has the history before its \
+                                         branch tips (a shallow repo, or a server such as dumb \
+                                         HTTP that doesn't say), so older commits may be only \
+                                         on this disk",
                                         remote.name
                                     ),
                                 )

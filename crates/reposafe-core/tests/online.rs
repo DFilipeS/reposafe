@@ -689,27 +689,53 @@ fn file_url(path: &Path) -> String {
     )
 }
 
+/// A repo whose three pushed commits a depth-1 bare copy of its server holds only the last of.
+fn shallow_server(fx: &Fixture) -> (PathBuf, PathBuf) {
+    let repo = fx.repo("app");
+    commit(&repo, "two.txt");
+    commit(&repo, "three.txt");
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let shallow = fx.remotes.join("shallow.git");
+    git(
+        &fx.remotes,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth",
+            "1",
+            &file_url(&fx.remotes.join("app.git")),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    (repo, shallow)
+}
+
+#[test]
+fn history_on_a_dumb_http_server_is_not_verified() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let (repo, shallow) = shallow_server(&fx);
+        git(&shallow, &["update-server-info"]);
+        git(
+            &repo,
+            &["remote", "set-url", "origin", &server().dumb_url(&shallow)],
+        );
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedCommits, Level::NotVerified)],
+            "{:#?}",
+            report.findings
+        );
+    });
+}
+
 #[test]
 fn history_a_shallow_server_cut_off_is_not_verified() {
     within(TEST_LIMIT, || {
         let fx = Fixture::new();
-        let repo = fx.repo("app");
-        commit(&repo, "two.txt");
-        commit(&repo, "three.txt");
-        git(&repo, &["push", "-q", "origin", "main"]);
-        let shallow = fx.remotes.join("shallow.git");
-        git(
-            &fx.remotes,
-            &[
-                "clone",
-                "-q",
-                "--bare",
-                "--depth",
-                "1",
-                &file_url(&fx.remotes.join("app.git")),
-                shallow.to_str().unwrap(),
-            ],
-        );
+        let (repo, shallow) = shallow_server(&fx);
         git(
             &repo,
             &["remote", "set-url", "origin", &server().url(&shallow)],

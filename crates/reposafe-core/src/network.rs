@@ -311,7 +311,7 @@ impl Inner {
         );
         let shallow = result.is_ok()
             && match trace.as_ref().map(|t| std::fs::read(t.path())) {
-                Some(Ok(trace)) => advertises_shallow(&trace),
+                Some(Ok(trace)) => history_unproven(&trace),
                 Some(Err(err)) => {
                     tracing::warn!(url, %err, "couldn't read the packet trace");
                     true
@@ -368,14 +368,38 @@ impl Inner {
     }
 }
 
-/// Whether a packet trace holds a `shallow <oid>` line the server sent.
-fn advertises_shallow(trace: &[u8]) -> bool {
-    String::from_utf8_lossy(trace).lines().any(|line| {
-        line.split_once("< shallow ").is_some_and(|(_, oid)| {
-            let oid = oid.trim();
-            oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
+/// Whether a server's history past its tips is unproven, from the packet trace of a protocol v0
+/// `ls-remote`: true unless the trace holds the whole advertisement, a first ref line with
+/// capabilities and then a flush, with no `shallow <oid>` line between. A dumb-HTTP server sends
+/// no advertisement at all, so it never proves its history.
+fn history_unproven(trace: &[u8]) -> bool {
+    let is_oid = |s: &str| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let received = String::from_utf8_lossy(trace)
+        .lines()
+        .filter_map(|line| {
+            let (_, packet) = line.split_once("packet:")?;
+            let (_, payload) = packet.split_once("< ")?;
+            Some(payload.trim_end().to_string())
         })
-    })
+        .collect::<Vec<_>>();
+    let Some(start) = received.iter().position(|p| {
+        p.split_once(' ')
+            .is_some_and(|(oid, rest)| is_oid(oid) && rest.contains("\\0"))
+    }) else {
+        return true;
+    };
+    for payload in &received[start..] {
+        if payload == "0000" {
+            return false;
+        }
+        if payload
+            .strip_prefix("shallow ")
+            .is_some_and(|oid| is_oid(oid.trim()))
+        {
+            return true;
+        }
+    }
+    true
 }
 
 /// Parses `<oid> TAB <ref>` lines, folding `<tag>^{}` lines into their tag as the peeled object.
