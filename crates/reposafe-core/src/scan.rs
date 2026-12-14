@@ -6,7 +6,7 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
-use crate::check::{check_repo, related_repos};
+use crate::check::{CheckOptions, check_repo_with, related_repos};
 use crate::git::Git;
 use crate::model::{RepoLocation, ScanEvent};
 use crate::walk::{WalkOptions, walk};
@@ -100,7 +100,10 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                         walk_into(&queue, std::slice::from_ref(&root), &options.walk);
                     }
                 }
-                let mut report = check_repo(&git, location);
+                let check = CheckOptions {
+                    cross_filesystems: options.walk.cross_filesystems,
+                };
+                let mut report = check_repo_with(&git, location, &check);
                 if let Some(finding) = problem {
                     report.findings.push(finding);
                     report.update_verdict();

@@ -406,6 +406,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "winapi-util",
 ]
 
 [[package]]

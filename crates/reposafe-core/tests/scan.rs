@@ -229,3 +229,81 @@ fn repos_inside_skip_listed_folders_are_scanned_whether_or_not_ignored() {
     }
     assert_eq!(found.len(), 6, "{found:#?}");
 }
+
+/// A tmpfs mounted at a folder for the life of the value, so a test can put a repo on another
+/// filesystem inside a working tree. Needs `sudo` without a password, as on CI's Linux runners.
+#[cfg(target_os = "linux")]
+struct TmpfsMount(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl TmpfsMount {
+    fn new(dir: &Path) -> Option<Self> {
+        std::fs::create_dir_all(dir).unwrap();
+        let mounted = std::process::Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs"])
+            .arg(dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        mounted.then(|| Self(dir.to_path_buf()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TmpfsMount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_repo_on_another_filesystem_stays_in_the_parents_untracked_files() {
+    let fx = Fixture::new();
+    let app = fx.repo("app");
+    let Some(_mount) = TmpfsMount::new(&app.join("mnt")) else {
+        eprintln!("skipped: can't mount a tmpfs without a password");
+        return;
+    };
+    let sub = app.join("mnt/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["commit", "-q", "--allow-empty", "-m", "private"]);
+
+    let reports = scan_all(std::slice::from_ref(&fx.scan_root));
+    assert_eq!(
+        summary(&reports),
+        vec![(
+            app.clone(),
+            RepoKind::WorkTree,
+            vec![FindingKind::Untracked]
+        )]
+    );
+    assert_eq!(reports[0].findings[0].details, vec!["mnt/sub/"]);
+
+    let options = ScanOptions {
+        roots: vec![fx.scan_root.clone()],
+        walk: reposafe_core::WalkOptions {
+            cross_filesystems: true,
+            ..Default::default()
+        },
+        ..ScanOptions::default()
+    };
+    let mut crossing: Vec<RepoReport> = scan(Git::detect().unwrap(), options)
+        .into_iter()
+        .filter_map(|event| match event {
+            ScanEvent::Checked(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    crossing.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        summary(&crossing),
+        vec![
+            (app, RepoKind::WorkTree, vec![]),
+            (sub, RepoKind::WorkTree, vec![FindingKind::NoRemote]),
+        ]
+    );
+}

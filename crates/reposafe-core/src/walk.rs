@@ -173,6 +173,19 @@ pub fn walk(
     });
 }
 
+/// The filesystem `path` is on, compared the way the walk compares it to stay on one.
+#[cfg(unix)]
+pub(crate) fn device_num(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().map(|m| m.dev())
+}
+
+#[cfg(windows)]
+pub(crate) fn device_num(path: &Path) -> std::io::Result<u64> {
+    let handle = winapi_util::Handle::from_path_any(path)?;
+    winapi_util::file::information(handle).map(|info| info.volume_serial_number())
+}
+
 fn error_path(err: &ignore::Error) -> Option<&Path> {
     match err {
         ignore::Error::WithPath { path, .. } => Some(path),

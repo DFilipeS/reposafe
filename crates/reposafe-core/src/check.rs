@@ -7,10 +7,23 @@ use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{Pushed, RefCheck, Refs, unpushed_findings};
+use crate::walk::device_num;
+
+/// How the scan that found a repo walked, which decides what it reports on its own.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions {
+    /// The walk descends into other filesystems, so it queues nested repos on them too.
+    pub cross_filesystems: bool,
+}
 
 /// Runs every check on one repo. Never fails: problems become findings.
 pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
-    match run_checks(git, &location) {
+    check_repo_with(git, location, &CheckOptions::default())
+}
+
+/// [`check_repo`] for a repo found by a walk with `options`.
+pub fn check_repo_with(git: &Git, location: RepoLocation, options: &CheckOptions) -> RepoReport {
+    match run_checks(git, &location, options) {
         Ok((branch, findings)) => RepoReport::new(location, branch, findings),
         Err(err) => RepoReport::new(location, None, vec![unreadable(&err)]),
     }
@@ -107,6 +120,7 @@ fn list_worktrees(
 fn run_checks(
     git: &Git,
     location: &RepoLocation,
+    options: &CheckOptions,
 ) -> Result<(Option<String>, Vec<Finding>), GitError> {
     let path = &location.path;
     let mut findings = Vec::new();
@@ -148,7 +162,10 @@ fn run_checks(
                 .lines()
                 .count();
         }
-        status.untracked.retain(|p| !is_nested_repo(path, p));
+        let mut repo_device = None;
+        status
+            .untracked
+            .retain(|p| !is_nested_repo(path, p, options.cross_filesystems, &mut repo_device));
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
@@ -458,11 +475,27 @@ fn unreadable(err: &GitError) -> Finding {
 }
 
 /// With `--untracked-files=all`, Git lists a nested repo as its folder with a trailing slash.
-/// The walk reports that repo on its own, so it isn't untracked work of this one.
-fn is_nested_repo(repo: &Path, untracked: &str) -> bool {
-    untracked
-        .strip_suffix('/')
-        .is_some_and(|dir| repo.join(dir).join(".git").exists())
+/// The walk reports that repo on its own, so it isn't untracked work of this one, unless the
+/// walk won't reach it because it lies on another filesystem. That costs a stat of each
+/// nested repo, and of this one once.
+fn is_nested_repo(
+    repo: &Path,
+    untracked: &str,
+    cross_filesystems: bool,
+    repo_device: &mut Option<Option<u64>>,
+) -> bool {
+    let Some(dir) = untracked.strip_suffix('/').map(|d| repo.join(d)) else {
+        return false;
+    };
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    if cross_filesystems {
+        return true;
+    }
+    let repo_device = *repo_device.get_or_insert_with(|| device_num(repo).ok());
+    // When either device is unknown, keep the folder as untracked work.
+    repo_device.is_some_and(|d| device_num(&dir).is_ok_and(|n| n == d))
 }
 
 #[derive(Debug, Default)]
