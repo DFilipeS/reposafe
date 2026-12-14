@@ -74,6 +74,7 @@ pub struct RepoList {
     verdicts: BTreeSet<Level>,
     sort: Sort,
     rows: Vec<usize>,
+    generation: u64,
 }
 
 impl RepoList {
@@ -91,6 +92,7 @@ impl RepoList {
             verdicts: BTreeSet::new(),
             sort: Sort::default(),
             rows: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -107,6 +109,7 @@ impl RepoList {
         self.found = 0;
         self.state = ScanState::Running;
         self.rows.clear();
+        self.generation += 1;
     }
 
     pub fn apply(&mut self, event: ScanEvent) {
@@ -203,6 +206,11 @@ impl RepoList {
 
     pub fn row(&self, row: usize) -> Option<&RepoReport> {
         self.rows.get(row).map(|&i| &self.reports[i])
+    }
+
+    /// Changes whenever the rows may have moved, so a view can find its selected repo again.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn row_of(&self, path: &Path) -> Option<usize> {
@@ -319,6 +327,7 @@ impl RepoList {
             by_key.then_with(|| a.path.cmp(&b.path))
         });
         self.rows = rows;
+        self.generation += 1;
     }
 }
 
@@ -391,7 +400,13 @@ mod tests {
         ]);
         assert_eq!(
             paths(&list),
-            ["/b-risk", "/z-risk", "/m-unverified", "/c-review", "/a-safe"]
+            [
+                "/b-risk",
+                "/z-risk",
+                "/m-unverified",
+                "/c-review",
+                "/a-safe"
+            ]
         );
     }
 
@@ -575,7 +590,10 @@ mod tests {
             .unwrap();
         let row = list.report(&repo).unwrap();
         assert_eq!(row.verdict, Level::AtRisk, "untracked files still count");
-        assert_eq!(row.findings[0].acknowledged.as_deref(), Some("scratch work"));
+        assert_eq!(
+            row.findings[0].acknowledged.as_deref(),
+            Some("scratch work")
+        );
         list.acknowledge(&config, &repo, FindingKind::Untracked, "generated")
             .unwrap();
         assert_eq!(list.report(&repo).unwrap().verdict, Level::Review);
@@ -591,8 +609,16 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                (repo.clone(), vec![FindingKind::Stash], "scratch work".into()),
-                (repo.clone(), vec![FindingKind::Untracked], "generated".into()),
+                (
+                    repo.clone(),
+                    vec![FindingKind::Stash],
+                    "scratch work".into()
+                ),
+                (
+                    repo.clone(),
+                    vec![FindingKind::Untracked],
+                    "generated".into()
+                ),
             ]
         );
 

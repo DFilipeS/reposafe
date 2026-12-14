@@ -184,7 +184,10 @@ pub fn spawn_first(launches: &[Launch]) -> Result<(), String> {
             Ok(()) => return Ok(()),
             Err(err) => {
                 tracing::warn!(program = %launch.program.display(), %err, "couldn't start");
-                last = Some(format!("Couldn't start {}: {err}", launch.program.display()));
+                last = Some(format!(
+                    "Couldn't start {}: {err}",
+                    launch.program.display()
+                ));
             }
         }
     }
@@ -388,7 +391,10 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
         let canonical = fs::canonicalize(&folder).unwrap();
-        assert_eq!(fs::read(&arg_file).unwrap(), folder.as_os_str().as_encoded_bytes());
+        assert_eq!(
+            fs::read(&arg_file).unwrap(),
+            folder.as_os_str().as_encoded_bytes()
+        );
         let pwd = fs::read_to_string(out.with_extension("dir")).unwrap();
         assert_eq!(Path::new(pwd.strip_suffix('\n').unwrap()), canonical);
     }

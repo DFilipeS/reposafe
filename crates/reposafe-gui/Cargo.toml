@@ -22,9 +22,12 @@ binaries = [{ path = "reposafe-gui", main = true }]
 before-packaging-command = "cargo build --release --locked -p reposafe-gui"
 
 [dependencies]
+crossbeam-channel = "0.5.17"
+dunce = "1.0.5"
 gpui-kit = "=1.0.0"
 reposafe-core = { version = "0.1.0", path = "../reposafe-core" }
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }

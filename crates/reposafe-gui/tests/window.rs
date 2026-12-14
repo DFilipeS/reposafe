@@ -1,0 +1,161 @@
+//! Drives the real window over a scan of fixture repos.
+
+use std::time::Duration;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+use reposafe_core::fixture::{Fixture, write};
+use reposafe_core::{FindingKind, Level, Settings};
+use reposafe_gui::app::{ReposafeApp, Startup};
+use reposafe_gui::repos::ScanState;
+
+fn open(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>, Entity<ReposafeApp>) {
+    cx.update(gpui_kit::init);
+    let mut app = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let view = cx.new(|cx| ReposafeApp::new(startup, window, cx));
+        app = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (window, app.unwrap())
+}
+
+/// One interaction, with its effects run and a fresh frame drawn before the next.
+fn step(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App),
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        f(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn paths(app: &Entity<ReposafeApp>, cx: &mut TestAppContext) -> Vec<String> {
+    app.read_with(cx, |app, cx| {
+        app.repos(cx)
+            .rows()
+            .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn filters_selects_and_acknowledges_through_the_window(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.repo("clean");
+    let dirty = fx.repo("dirty");
+    write(&dirty, "notes.txt", "only here\n");
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "# my settings\n").unwrap();
+
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(config.clone()),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    let app_for_wait = app.clone();
+    cx.wait_for(window.into(), Duration::from_secs(60), move |_, cx| {
+        app_for_wait.read(cx).repos(cx).state() == ScanState::Finished
+    })
+    .await;
+
+    assert_eq!(paths(&app, cx), ["dirty", "clean"], "at risk first");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status").label(),
+            Some("1 repos hold work that exists only on this disk")
+        );
+
+        window.click("verdict-safe", cx);
+    })
+    .unwrap();
+    assert_eq!(paths(&app, cx), ["clean"]);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("verdict-safe", cx);
+        window.click("filter", cx);
+        window.input("DIRT", cx);
+    })
+    .unwrap();
+    assert_eq!(paths(&app, cx), ["dirty"]);
+
+    step(cx, window, |window, cx| {
+        window.click(("repo-row", 0usize), cx)
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            window.find("details-path").label(),
+            Some(dirty.to_string_lossy().as_ref())
+        );
+        window.click("acknowledge-untracked", cx);
+    });
+    step(cx, window, |window, cx| window.click("ack-confirm", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            window.find("ack-error").label(),
+            Some("an acknowledgement needs a reason"),
+            "an empty reason is refused"
+        );
+        window.click("ack-reason", cx);
+        window.input("scratch notes", cx);
+    });
+    step(cx, window, |window, cx| window.click("ack-confirm", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find("ack-error").is_none(), "the dialog closed");
+    });
+
+    let verdict = app.read_with(cx, |app, cx| app.repos(cx).report(&dirty).unwrap().verdict);
+    assert_eq!(verdict, Level::Acknowledged, "the row updates at once");
+    let saved = Settings::load(Some(&config)).unwrap();
+    assert_eq!(saved.acknowledge.len(), 1);
+    assert_eq!(saved.acknowledge[0].kinds, [FindingKind::Untracked]);
+    assert_eq!(saved.acknowledge[0].reason, "scratch notes");
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .starts_with("# my settings\n")
+    );
+}
+
+#[gpui_kit::test]
+async fn an_unreadable_root_is_never_shown_as_safe(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.repo("clean");
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let missing = fx.scan_root.join("missing");
+    let (window, app) = open(
+        cx,
+        Startup {
+            config: Some(config),
+            roots: vec![fx.scan_root.clone(), missing],
+            ..Startup::default()
+        },
+    );
+    let app_for_wait = app.clone();
+    cx.wait_for(window.into(), Duration::from_secs(60), move |_, cx| {
+        app_for_wait.read(cx).repos(cx).state() == ScanState::Finished
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status").label(),
+            Some("Nothing proven at risk, but not everything could be checked")
+        );
+        assert_eq!(
+            window.find("walk-errors").label(),
+            Some("1 folders couldn't be read")
+        );
+    })
+    .unwrap();
+}

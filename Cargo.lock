@@ -6111,8 +6111,13 @@ dependencies = [
 name = "reposafe-gui"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
+ "dunce",
  "gpui-kit",
  "reposafe-core",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
