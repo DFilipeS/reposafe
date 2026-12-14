@@ -74,23 +74,36 @@ fn canonical(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// How long to wait in all when Windows reports the config file busy.
+const RETRY_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// The waits between attempts: doubling from 10 ms, adding up to [`RETRY_FOR`].
+fn retry_waits() -> impl Iterator<Item = std::time::Duration> {
+    let (mut wait, mut left) = (std::time::Duration::from_millis(10), RETRY_FOR);
+    std::iter::from_fn(move || {
+        let this = wait.min(left);
+        left -= this;
+        wait *= 2;
+        (!this.is_zero()).then_some(this)
+    })
+}
+
 /// Moves `temp` over `target`. On Windows the move fails with "access denied" while another
-/// program, such as a virus scanner, still has `target` open, so it is retried for a moment.
+/// program, such as a virus scanner, still has `target` open, so it is retried there for up to
+/// [`RETRY_FOR`] in all.
 fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
-    let mut wait = std::time::Duration::from_millis(10);
+    let mut waits = retry_waits();
     loop {
-        match fs::rename(temp, target) {
-            Err(err)
-                if cfg!(windows)
-                    && err.kind() == io::ErrorKind::PermissionDenied
-                    && wait <= std::time::Duration::from_secs(1) =>
-            {
-                tracing::debug!(file = %target.display(), %err, "file busy, retrying");
-                std::thread::sleep(wait);
-                wait *= 2;
-            }
-            result => return result,
-        }
+        let err = match fs::rename(temp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        let busy = cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
+        let Some(wait) = busy.then(|| waits.next()).flatten() else {
+            return Err(err);
+        };
+        tracing::debug!(file = %target.display(), %err, ?wait, "file busy, retrying");
+        std::thread::sleep(wait);
     }
 }
 
@@ -200,4 +213,17 @@ pub fn append_acknowledgement(file: &Path, entry: &Acknowledgement) -> Result<()
         return Err(write_error(err));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_busy_file_retries_add_up_to_the_stated_total() {
+        let waits: Vec<_> = retry_waits().collect();
+        assert_eq!(waits.iter().sum::<std::time::Duration>(), RETRY_FOR);
+        assert_eq!(RETRY_FOR, std::time::Duration::from_millis(2500));
+        assert_eq!(waits[0], std::time::Duration::from_millis(10));
+    }
 }
