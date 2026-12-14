@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
+use crate::gitdir::GitDirs;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{RefCheck, Refs, unpushed_findings};
 
@@ -50,6 +51,11 @@ fn run_checks(
         detached_head = bare_detached_head(path);
     }
 
+    let dirs = GitDirs::resolve(location).ok();
+    if let Some(dirs) = &dirs {
+        findings.extend(operation_findings(dirs));
+    }
+
     if !config.remotes().is_empty() {
         let refs = Refs::read(git, path)?;
         let check = RefCheck {
@@ -69,6 +75,20 @@ fn run_checks(
     }
 
     Ok((branch, findings))
+}
+
+fn operation_findings(dirs: &GitDirs) -> Option<Finding> {
+    let operations = dirs.operations_in_progress();
+    let message = match operations.as_slice() {
+        [] => return None,
+        [one] => format!("{one} in progress"),
+        many => format!("{} in progress", many.join(" and ")),
+    };
+    Some(
+        Finding::new(FindingKind::OperationInProgress, Level::AtRisk, message)
+            .details(operations.iter().map(|o| o.to_lowercase()).collect())
+            .evidence("git status"),
+    )
 }
 
 /// A bare repo's HEAD names a branch, unless it was detached on purpose.

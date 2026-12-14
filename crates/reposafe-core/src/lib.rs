@@ -5,6 +5,7 @@ mod config;
 #[cfg(feature = "fixture")]
 pub mod fixture;
 pub mod git;
+mod gitdir;
 pub mod model;
 mod refs;
 pub mod scan;

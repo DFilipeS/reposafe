@@ -430,3 +430,118 @@ fn every_change_kind_together() {
         ]
     );
 }
+
+/// Runs a git command that is expected to stop with a conflict.
+fn git_fails(repo: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=f",
+            "-c",
+            "user.email=f@e",
+            "-c",
+            "core.editor=true",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "git {args:?} should stop");
+}
+
+/// A pushed repo where `main` and `other` change README.md differently.
+fn diverged(fx: &Fixture, rel: &str) -> std::path::PathBuf {
+    let repo = fx.repo(rel);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    write(&repo, "README.md", "other\n");
+    git(&repo, &["commit", "-q", "-am", "other"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    write(&repo, "README.md", "main\n");
+    git(&repo, &["commit", "-q", "-am", "main"]);
+    git(&repo, &["push", "-q", "origin", "main", "other"]);
+    repo
+}
+
+fn operation(report: &reposafe_core::RepoReport) -> &str {
+    &finding(report, FindingKind::OperationInProgress).message
+}
+
+#[test]
+fn operations_in_progress_are_at_risk() {
+    let fx = Fixture::new();
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("merge", &["merge", "other"], "Merge in progress"),
+        ("rebase", &["rebase", "other"], "Rebase in progress"),
+        ("pick", &["cherry-pick", "other"], "Cherry-pick in progress"),
+        (
+            "revert",
+            &["revert", "--no-edit", "HEAD"],
+            "Revert in progress",
+        ),
+    ];
+    for (name, args, message) in cases {
+        let repo = diverged(&fx, name);
+        if name == "revert" {
+            write(&repo, "README.md", "edited after\n");
+            git(&repo, &["commit", "-q", "-am", "after"]);
+            git(&repo, &["push", "-q"]);
+            git_fails(&repo, &["revert", "--no-edit", "HEAD~1"]);
+        } else {
+            git_fails(&repo, args);
+        }
+        let report = check(&repo, RepoKind::WorkTree);
+        assert_eq!(operation(&report), message, "{name}");
+        let f = finding(&report, FindingKind::OperationInProgress);
+        assert_eq!(f.level, Level::AtRisk);
+        assert_eq!(f.evidence.as_deref(), Some("git status"));
+    }
+}
+
+#[test]
+fn bisect_in_progress_is_at_risk() {
+    let fx = Fixture::new();
+    let repo = diverged(&fx, "bisect");
+    git(&repo, &["bisect", "start"]);
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(operation(&report), "Bisect in progress");
+    assert_eq!(kinds(&report), vec![FindingKind::OperationInProgress]);
+}
+
+#[test]
+fn operations_are_found_in_linked_worktrees_and_submodules() {
+    let fx = Fixture::new();
+    let repo = diverged(&fx, "app");
+    let worktree = fx.scan_root.join("app-wt");
+    git(&repo, &["checkout", "-q", "--detach"]);
+    git(
+        &repo,
+        &["worktree", "add", "-q", worktree.to_str().unwrap(), "main"],
+    );
+    git_fails(&worktree, &["merge", "other"]);
+    assert_eq!(
+        operation(&check(&worktree, RepoKind::GitFile)),
+        "Merge in progress"
+    );
+    assert!(!kinds(&check(&repo, RepoKind::WorkTree)).contains(&FindingKind::OperationInProgress));
+
+    let lib = fx.repo("lib");
+    let host = fx.repo("host");
+    git(
+        &host,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    let sub = host.join("vendor/lib");
+    git(&sub, &["bisect", "start"]);
+    assert_eq!(
+        operation(&check(&sub, RepoKind::GitFile)),
+        "Bisect in progress"
+    );
+}
