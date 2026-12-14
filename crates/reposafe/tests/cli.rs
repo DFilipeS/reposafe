@@ -602,3 +602,24 @@ fn ignored_files_settings_extend_or_replace_the_rebuildable_list() {
         serde_json::json!([".env", "node_modules/"])
     );
 }
+
+#[test]
+fn finding_messages_line_up_when_kind_names_are_long() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    write(&repo, "a.txt", "a");
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "local"]);
+    write(&repo, "b.txt", "b");
+    let out = run(&[fx.scan_root.to_str().unwrap()]);
+    let text = stdout(&out);
+    let starts: Vec<usize> = ["untracked", "unpushedCommits"]
+        .iter()
+        .map(|kind| {
+            let line = text.lines().find(|l| l.contains(kind)).unwrap();
+            let after_kind = line.find(kind).unwrap() + kind.len();
+            after_kind + line[after_kind..].len() - line[after_kind..].trim_start().len()
+        })
+        .collect();
+    assert_eq!(starts[0], starts[1], "{text}");
+}

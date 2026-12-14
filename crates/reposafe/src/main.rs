@@ -261,12 +261,19 @@ fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
             write!(out, " ({branch})")?;
         }
         writeln!(out, ": {s}{}{s:#}", report.verdict)?;
+        let width = report
+            .findings
+            .iter()
+            .map(|f| f.kind.as_str().len())
+            .max()
+            .unwrap_or(0)
+            .max(12);
         for finding in &report.findings {
             let s = style(finding.effective_level());
             let mut lines = finding.message.lines();
             write!(
                 out,
-                "  {s}{:<12}{s:#} {:<12} {}",
+                "  {s}{:<12}{s:#} {:<width$} {}",
                 finding.effective_level().label(),
                 finding.kind.as_str(),
                 lines.next().unwrap_or_default()
@@ -276,10 +283,10 @@ fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
             }
             writeln!(out)?;
             for line in lines {
-                writeln!(out, "  {:<12} {:<12} {line}", "", "")?;
+                writeln!(out, "  {:<12} {:<width$} {line}", "", "")?;
             }
             if let Some(reason) = &finding.acknowledged {
-                writeln!(out, "  {:<12} {:<12} acknowledged: {reason}", "", "")?;
+                writeln!(out, "  {:<12} {:<width$} acknowledged: {reason}", "", "")?;
             }
         }
     }
