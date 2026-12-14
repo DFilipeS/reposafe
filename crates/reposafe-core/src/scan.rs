@@ -8,6 +8,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::check::{CheckOptions, check_repo_with, related_repos};
 use crate::git::Git;
+use crate::ignored::IgnoredFilesOptions;
 use crate::model::{RepoLocation, ScanEvent};
 use crate::walk::{WalkOptions, walk, walk_reaches};
 
@@ -17,6 +18,7 @@ pub struct ScanOptions {
     pub walk: WalkOptions,
     /// Threads that run checks. 0 means one per CPU.
     pub workers: usize,
+    pub ignored_files: IgnoredFilesOptions,
 }
 
 /// Repos waiting for a worker. Both the walk and the workers add to it, so it closes once the
@@ -102,6 +104,7 @@ pub fn scan(git: Git, options: ScanOptions) -> Receiver<ScanEvent> {
                 }
                 let check = CheckOptions {
                     walk: options.walk.clone(),
+                    ignored_files: options.ignored_files.clone(),
                 };
                 let mut report = check_repo_with(&git, location, &check);
                 if let Some(finding) = problem {

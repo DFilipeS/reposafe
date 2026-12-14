@@ -135,6 +135,171 @@ fn ignored_files_are_not_untracked() {
     assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
 }
 
+/// Commits and pushes a `.gitignore`, so only the ignored files themselves are left to report.
+fn ignore(repo: &Path, patterns: &str) {
+    write(repo, ".gitignore", patterns);
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["commit", "-q", "-m", "ignore"]);
+    git(repo, &["push", "-q"]);
+}
+
+#[test]
+fn ignored_env_file_is_reported_for_review() {
+    let fx = Fixture::new();
+    let repo = fx.repo("env");
+    ignore(&repo, ".env\n");
+    write(&repo, ".env", "SECRET=1\n");
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::IgnoredFiles);
+    assert_eq!(f.level, Level::Review);
+    assert_eq!(f.message, "1 ignored path that may not be rebuildable");
+    assert_eq!(f.details, vec![".env"]);
+    assert_eq!(f.evidence.as_deref(), Some("git status --ignored=matching"));
+    assert_eq!(kinds(&report), vec![FindingKind::IgnoredFiles]);
+    assert_eq!(report.verdict, Level::Review);
+}
+
+#[test]
+fn ignored_folders_with_data_are_reported_as_one_path() {
+    let fx = Fixture::new();
+    let repo = fx.repo("data");
+    ignore(&repo, "data/\n*.sqlite\n");
+    write(&repo, "data/a/one.csv", "1");
+    write(&repo, "data/two.csv", "2");
+    write(&repo, "app/local.sqlite", "3");
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::IgnoredFiles);
+    assert_eq!(f.message, "2 ignored paths that may not be rebuildable");
+    assert_eq!(f.details, vec!["app/local.sqlite", "data/"]);
+}
+
+#[test]
+fn rebuildable_artifacts_are_not_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("artifacts");
+    ignore(
+        &repo,
+        "node_modules/\ntarget/\n__pycache__/\n*.pyc\n.DS_Store\n.idea/\n*.o\n.venv/\n",
+    );
+    write(&repo, "node_modules/left-pad/index.js", "x");
+    write(&repo, "web/node_modules/.bin/tool", "x");
+    write(&repo, "target/debug/app", "x");
+    write(&repo, "src/__pycache__/m.cpython-312.pyc", "x");
+    write(&repo, "src/stale.pyc", "x");
+    write(&repo, ".DS_Store", "x");
+    write(&repo, "docs/.DS_Store", "x");
+    write(&repo, ".idea/workspace.xml", "x");
+    write(&repo, "lib/util.o", "x");
+    write(&repo, ".venv/bin/python", "x");
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
+
+#[test]
+fn ignored_editor_project_config_is_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("editor-config");
+    ignore(&repo, ".vscode/\n.settings/\n.project\n");
+    write(&repo, ".vscode/launch.json", "{}");
+    write(&repo, ".settings/org.eclipse.jdt.core.prefs", "x");
+    write(&repo, ".project", "x");
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::IgnoredFiles).details,
+        vec![".project", ".settings/", ".vscode/"]
+    );
+}
+
+#[test]
+fn rebuildable_names_only_hide_whole_path_components() {
+    let fx = Fixture::new();
+    let repo = fx.repo("lookalikes");
+    ignore(&repo, "*\n!.gitignore\n");
+    write(&repo, "targets/list.txt", "x");
+    write(&repo, "my-build/notes.txt", "x");
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::IgnoredFiles).details,
+        vec!["my-build/", "targets/"]
+    );
+}
+
+#[test]
+fn ignored_folder_holding_only_a_nested_repo_is_not_ignored_files() {
+    let fx = Fixture::new();
+    let repo = fx.repo("outer");
+    ignore(&repo, "vendor/\n");
+    fx.repo("outer/vendor/lib");
+    write(&repo, "vendor/lib/build/out.bin", "x");
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
+
+#[test]
+fn ignored_nested_repo_folder_is_not_ignored_files() {
+    let fx = Fixture::new();
+    let repo = fx.repo("outer");
+    ignore(&repo, "vendor/lib/\n");
+    fx.repo("outer/vendor/lib");
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
+
+#[test]
+fn ignored_folder_with_a_nested_repo_and_other_files_is_still_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("outer");
+    ignore(&repo, "vendor/\n");
+    fx.repo("outer/vendor/lib");
+    write(&repo, "vendor/patches/mine.diff", "x");
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::IgnoredFiles).details,
+        vec!["vendor/"]
+    );
+}
+
+#[test]
+fn ignored_folder_holding_only_rebuildable_folders_is_not_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("only-artifacts");
+    ignore(&repo, "tools/\n");
+    write(&repo, "tools/node_modules/x/index.js", "x");
+    write(&repo, "tools/target/debug/app", "x");
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
+
+#[test]
+fn ignored_files_list_is_capped_with_the_total_in_the_message() {
+    let fx = Fixture::new();
+    let repo = fx.repo("many");
+    ignore(&repo, "*.dat\n");
+    for n in 0..60 {
+        write(&repo, &format!("d{n:02}.dat"), "x");
+    }
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::IgnoredFiles);
+    assert_eq!(
+        f.message,
+        "60 ignored paths that may not be rebuildable (showing the first 50)"
+    );
+    assert_eq!(f.details.len(), 50);
+    assert_eq!(f.details[0], "d00.dat");
+    assert_eq!(f.details[49], "d49.dat");
+}
+
+#[test]
+fn ignored_files_do_not_hide_at_risk_findings() {
+    let fx = Fixture::new();
+    let repo = fx.repo("both");
+    ignore(&repo, ".env\n");
+    write(&repo, ".env", "x");
+    write(&repo, "notes.txt", "x");
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        kinds(&report),
+        vec![FindingKind::Untracked, FindingKind::IgnoredFiles]
+    );
+    assert_eq!(report.verdict, Level::AtRisk);
+}
+
 #[test]
 fn stashes_are_at_risk() {
     let fx = Fixture::new();
@@ -221,6 +386,26 @@ fn commit(repo: &Path, file: &str) {
 
 fn findings_of(report: &reposafe_core::RepoReport, kind: FindingKind) -> Vec<&Finding> {
     report.findings.iter().filter(|f| f.kind == kind).collect()
+}
+
+#[test]
+fn ignored_files_cost_no_extra_git_call() {
+    let fx = Fixture::new();
+    let repo = fx.repo("ignored-calls");
+    ignore(&repo, ".env\nnode_modules/\n");
+    write(&repo, ".env", "x");
+    write(&repo, "node_modules/a/b.js", "x");
+    let git = Git::detect().unwrap();
+    let before = git.calls();
+    let report = check_repo(
+        &git,
+        RepoLocation {
+            path: repo,
+            kind: RepoKind::WorkTree,
+        },
+    );
+    assert_eq!(kinds(&report), vec![FindingKind::IgnoredFiles]);
+    assert_eq!(git.calls() - before, 3);
 }
 
 #[test]

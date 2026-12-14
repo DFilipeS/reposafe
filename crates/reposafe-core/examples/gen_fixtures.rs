@@ -1,7 +1,8 @@
 //! Generates a tree of fixture repos for timing scans: `gen_fixtures <dir> <count>`.
 //! Repos go in `<dir>/scan` and share a remote URL that is never contacted. Every tenth repo has
-//! an uncommitted change and every fifth an unpushed branch, so the scan exercises findings too.
-//! Each repo also has a gitignored `target` folder, so the walk's cost inside artifacts is timed.
+//! an uncommitted change, every fifth an unpushed branch and every fourth an ignored `.env`, so the
+//! scan exercises findings too. Every repo has ignored `node_modules` and `target` folders, so the
+//! walk's cost inside artifacts is timed.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -26,13 +27,19 @@ fn main() {
         for f in 0..20 {
             write(&repo, &format!("src/file{f}.txt"), &format!("{i} {f}\n"));
         }
-        // Gitignored build output, which the walk searches for nested repos.
-        write(&repo, ".gitignore", "target/\n");
+        write(&repo, ".gitignore", "node_modules/\ntarget/\n.env\n");
         for c in 0..20 {
             write(&repo, &format!("target/debug/build/c{c}/out/o"), "o");
         }
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "initial"]);
+        for f in 0..50 {
+            write(&repo, &format!("node_modules/pkg/f{f}.js"), "x\n");
+        }
+        write(&repo, "target/debug/app", "x\n");
+        if i % 4 == 2 {
+            write(&repo, ".env", "SECRET=1\n");
+        }
         git(&repo, &["remote", "add", "origin", remote]);
         git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         if i % 5 == 1 {

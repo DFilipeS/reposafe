@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::config::RepoConfig;
 use crate::git::{Git, GitError, path_from_bytes};
 use crate::gitdir::GitDirs;
+use crate::ignored::{self, IgnoredFilesOptions};
 use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
@@ -14,9 +15,11 @@ use crate::walk::{WalkOptions, walk_reaches};
 pub struct CheckOptions {
     /// The walk's options. A nested repo the walk would reach is left to its own report.
     pub walk: WalkOptions,
+    /// Which ignored files count as rebuildable.
+    pub ignored_files: IgnoredFilesOptions,
 }
 
-/// Runs every check on one repo. Never fails: problems become findings.
+/// Runs every check on one repo with the default options. Never fails: problems become findings.
 pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
     check_repo_with(git, location, &CheckOptions::default())
 }
@@ -124,6 +127,7 @@ fn run_checks(
 ) -> Result<(Option<String>, Vec<Finding>), GitError> {
     let path = &location.path;
     let mut findings = Vec::new();
+    let mut ignored_finding = None;
     let mut branch = None;
     let config = RepoConfig::read(git, path)?;
     let no_repo_filters = config.untrusted_filter_overrides();
@@ -153,6 +157,7 @@ fn run_checks(
                 "--branch",
                 "--show-stash",
                 "--untracked-files=all",
+                "--ignored=matching",
                 "-z",
             ]),
         )?;
@@ -174,6 +179,7 @@ fn run_checks(
         branch = status.branch.clone();
         detached_head = status.detached_head();
         findings.extend(status.findings());
+        ignored_finding = ignored::finding(path, &status.ignored, &options.ignored_files);
         if let Some(dirs) = &dirs {
             findings.extend(index_findings(git, path, dirs, &config, &no_repo_filters)?);
         }
@@ -261,6 +267,7 @@ fn run_checks(
         );
     }
 
+    findings.extend(ignored_finding);
     Ok((branch, findings))
 }
 
@@ -708,11 +715,13 @@ struct Status {
     untracked: Vec<String>,
     /// Submodules whose only changes are inside their own checkout.
     inside_submodules: Vec<String>,
+    /// Ignored files, with ignored folders collapsed to one path with a trailing slash.
+    ignored: Vec<String>,
     stashes: usize,
 }
 
 impl Status {
-    /// Parses `git status --porcelain=v2 --branch --show-stash -z`.
+    /// Parses `git status --porcelain=v2 --branch --show-stash --ignored=matching -z`.
     fn parse(out: &[u8]) -> Self {
         let mut status = Status::default();
         let mut records = out
@@ -763,6 +772,7 @@ impl Status {
                     }
                 }
                 "?" => status.untracked.push(rest.to_string()),
+                "!" => status.ignored.push(rest.to_string()),
                 _ => {}
             }
         }

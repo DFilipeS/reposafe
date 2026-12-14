@@ -477,3 +477,23 @@ fn repos_whose_git_marker_is_a_symlink_keep_their_work_on_the_parent() {
     assert_eq!(reports[0].findings[0].details, vec!["sub"]);
     assert_eq!(reports[0].findings[1].details, vec!["inner/"]);
 }
+
+#[test]
+fn nested_repo_in_an_ignored_folder_is_scanned_on_its_own() {
+    let fx = Fixture::new();
+    let outer = fx.repo("outer");
+    write(&outer, ".gitignore", "vendor/\n");
+    git(&outer, &["add", ".gitignore"]);
+    git(&outer, &["commit", "-q", "-m", "ignore"]);
+    git(&outer, &["push", "-q"]);
+    let inner = fx.repo("outer/vendor/lib");
+    write(&inner, "wip.txt", "unsaved\n");
+
+    assert_eq!(
+        summary(&scan_all(std::slice::from_ref(&fx.scan_root))),
+        vec![
+            (outer, RepoKind::WorkTree, vec![]),
+            (inner, RepoKind::WorkTree, vec![FindingKind::Untracked]),
+        ]
+    );
+}
