@@ -232,8 +232,7 @@ fn pushed_clean_repo_needs_three_git_calls() {
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "files"]);
-    git(&repo, &["tag", "v1"]);
-    git(&repo, &["push", "-q", "origin", "main", "v1"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
     for version in ["2", "3", "4"] {
         git(&repo, &["update-index", "--index-version", version]);
         let git = Git::detect().unwrap();
@@ -314,7 +313,39 @@ fn tags_on_commits_no_remote_has_are_at_risk() {
         f.evidence.as_deref(),
         Some("git log --oneline --tags --not --remotes")
     );
+    let rest = findings_of(&report, FindingKind::UnpushedTags);
+    assert_eq!(rest.len(), 2, "{:#?}", report.findings);
+    assert_eq!(rest[1].level, Level::NotVerified);
+    assert_eq!(rest[1].details, vec!["pushed-commit"]);
+}
+
+#[test]
+fn tags_offline_are_not_verified_even_on_pushed_commits() {
+    let fx = Fixture::new();
+    let repo = fx.repo("tag-proof");
+    git(&repo, &["tag", "-a", "-m", "private notes", "annotated"]);
+    git(&repo, &["tag", "light"]);
+    write(&fx.remotes, "blob.txt", "private\n");
+    let blob_path = fx.remotes.join("blob.txt");
+    let blob = git(&repo, &["hash-object", "-w", blob_path.to_str().unwrap()]);
+    git(&repo, &["tag", "blob-tag", blob.trim()]);
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    git(&repo, &["tag", "-a", "-m", "tree", "tree-tag", tree.trim()]);
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::UnpushedTags);
+    assert_eq!(f.level, Level::NotVerified);
+    assert_eq!(
+        f.message,
+        "4 tags reposafe can't confirm were pushed; tags are checked against the server in online mode"
+    );
+    assert_eq!(
+        f.details,
+        vec!["annotated", "blob-tag", "light", "tree-tag"]
+    );
+    assert_eq!(f.evidence.as_deref(), Some("git ls-remote --tags"));
     assert_eq!(kinds(&report), vec![FindingKind::UnpushedTags]);
+    assert_eq!(report.verdict, Level::NotVerified);
 }
 
 #[test]
@@ -367,7 +398,6 @@ fn bare_repo_gets_commit_checks() {
         ],
     );
     git(&bare, &["update-ref", "refs/remotes/origin/main", "main~1"]);
-    git(&bare, &["tag", "v1", "main~1"]);
     let report = check(&bare, RepoKind::Bare);
     assert_eq!(kinds(&report), vec![FindingKind::UnpushedCommits]);
     assert_eq!(

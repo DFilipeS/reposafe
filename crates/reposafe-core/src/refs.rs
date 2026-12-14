@@ -4,12 +4,22 @@ use std::path::Path;
 use crate::git::{Git, GitError};
 use crate::model::{Finding, FindingKind, Level};
 
-/// Local branches and tags with the commits they point at, and the remote-tracking tips.
+/// A local tag.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Tag {
+    pub name: String,
+    /// The object the tag ref points at: a tag object for annotated tags.
+    pub oid: String,
+    /// The commit it peels to, or `None` for a tag on a tree or blob.
+    pub commit: Option<String>,
+}
+
+/// Local branches and tags, and the remote-tracking tips.
 #[derive(Debug, Default)]
 pub(crate) struct Refs {
     /// `(name, commit)`, sorted by name.
     branches: Vec<(String, String)>,
-    tags: Vec<(String, String)>,
+    tags: Vec<Tag>,
     remote_tips: Vec<String>,
 }
 
@@ -25,11 +35,18 @@ impl Refs {
                 "refs/remotes",
             ],
         )?;
-        Ok(Self::parse(&String::from_utf8_lossy(&out)))
+        let (mut refs, unpeeled) = Self::parse(&String::from_utf8_lossy(&out));
+        if !unpeeled.is_empty() {
+            refs.peel(git, repo, &unpeeled)?;
+        }
+        Ok(refs)
     }
 
-    fn parse(out: &str) -> Self {
+    /// Returns the refs and the indexes of tags that `%(*objecttype)` left as a tag. Current Git
+    /// peels a tag of a tag fully; older versions may peel only one level.
+    fn parse(out: &str) -> (Self, Vec<usize>) {
         let mut refs = Self::default();
+        let mut unpeeled = Vec::new();
         for line in out.lines() {
             let mut fields = line.splitn(5, ' ');
             let (Some(oid), Some(kind), Some(peeled), Some(peeled_kind), Some(name)) = (
@@ -41,30 +58,63 @@ impl Refs {
             ) else {
                 continue;
             };
-            // Tags can point at trees or blobs, which hold no history to lose.
             let commit = match (kind, peeled_kind) {
-                ("commit", _) => oid,
-                (_, "commit") => peeled,
-                _ => continue,
-            }
-            .to_string();
-            if let Some(branch) = name.strip_prefix("refs/heads/") {
-                refs.branches.push((branch.to_string(), commit));
-            } else if let Some(tag) = name.strip_prefix("refs/tags/") {
-                refs.tags.push((tag.to_string(), commit));
-            } else {
-                refs.remote_tips.push(commit);
+                ("commit", _) => Some(oid.to_string()),
+                (_, "commit") => Some(peeled.to_string()),
+                _ => None,
+            };
+            if let Some(tag) = name.strip_prefix("refs/tags/") {
+                if peeled_kind == "tag" {
+                    unpeeled.push(refs.tags.len());
+                }
+                refs.tags.push(Tag {
+                    name: tag.to_string(),
+                    oid: oid.to_string(),
+                    commit,
+                });
+            } else if let Some(commit) = commit {
+                match name.strip_prefix("refs/heads/") {
+                    Some(branch) => refs.branches.push((branch.to_string(), commit)),
+                    None => refs.remote_tips.push(commit),
+                }
             }
         }
-        refs
+        (refs, unpeeled)
     }
 
-    /// Commits that count as pushed, with their history.
-    ///
-    /// Offline, these are the remote-tracking refs from the last fetch or push. Online mode
-    /// replaces this with the tips the servers report.
-    fn pushed_tips(&self) -> &[String] {
-        &self.remote_tips
+    /// Peels nested tags all the way with one `cat-file` call.
+    fn peel(&mut self, git: &Git, repo: &Path, unpeeled: &[usize]) -> Result<(), GitError> {
+        let input: String = unpeeled
+            .iter()
+            .map(|&i| format!("{}^{{}}\n", self.tags[i].oid))
+            .collect();
+        let out = git.run_with_input(repo, ["cat-file", "--batch-check"], input.as_bytes())?;
+        for (&i, line) in unpeeled.iter().zip(String::from_utf8_lossy(&out).lines()) {
+            let mut fields = line.split(' ');
+            if let (Some(oid), Some("commit")) = (fields.next(), fields.next()) {
+                self.tags[i].commit = Some(oid.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a remote already has. Every check that asks "was this pushed?" reads it from here.
+pub(crate) struct Pushed {
+    /// Commits a remote has, together with their history.
+    pub tips: HashSet<String>,
+    /// Tag names with the object each points at on the server, or `None` when unknown.
+    pub tags: Option<HashMap<String, String>>,
+}
+
+impl Pushed {
+    /// Offline, the remote-tracking refs from the last fetch or push. They don't record which
+    /// tags a server has. Online mode builds this from what the servers report instead.
+    pub fn offline(refs: &Refs) -> Self {
+        Self {
+            tips: refs.remote_tips.iter().cloned().collect(),
+            tags: None,
+        }
     }
 }
 
@@ -77,44 +127,48 @@ pub(crate) struct RefCheck<'a> {
     pub shared_refs: bool,
 }
 
-/// Branches, tags and a detached HEAD with commits that no pushed tip contains.
+/// Branches, tags and a detached HEAD with commits that `pushed` doesn't contain, and tags
+/// that can't be shown to be on a server.
 ///
 /// Costs no git call when every local tip is itself a pushed tip, and one `rev-list` otherwise.
 pub(crate) fn unpushed_findings(
     git: &Git,
     repo: &Path,
     refs: &Refs,
+    pushed: &Pushed,
     check: RefCheck,
 ) -> Result<Vec<Finding>, GitError> {
-    let pushed: HashSet<&str> = refs.pushed_tips().iter().map(String::as_str).collect();
-    let is_unpushed = |(_, oid): &&(String, String)| !pushed.contains(oid.as_str());
-    let branches: Vec<_> = refs.branches.iter().filter(is_unpushed).collect();
-    let tags: Vec<_> = if check.shared_refs {
-        refs.tags.iter().filter(is_unpushed).collect()
-    } else {
-        Vec::new()
-    };
-    let head = check.detached_head.filter(|oid| !pushed.contains(oid));
-    let report_branches = check.shared_refs && !branches.is_empty();
-    if !report_branches && tags.is_empty() && head.is_none() {
-        return Ok(Vec::new());
-    }
+    let is_unpushed = |oid: &str| !pushed.tips.contains(oid);
+    let branches: Vec<_> = refs
+        .branches
+        .iter()
+        .filter(|(_, oid)| is_unpushed(oid))
+        .collect();
+    let tags: &[Tag] = if check.shared_refs { &refs.tags } else { &[] };
+    let head = check.detached_head.filter(|oid| is_unpushed(oid));
 
-    let mut input = String::new();
-    for (_, oid) in branches.iter().chain(&tags) {
-        input.push_str(oid);
-        input.push('\n');
-    }
-    if let Some(oid) = head {
-        input.push_str(oid);
-        input.push('\n');
-    }
-    for oid in &pushed {
-        input.push('^');
-        input.push_str(oid);
-        input.push('\n');
-    }
-    let out = git.run_with_input(repo, ["rev-list", "--parents", "--stdin"], input.as_bytes())?;
+    let mut tips: Vec<&str> = branches.iter().map(|(_, oid)| oid.as_str()).collect();
+    tips.extend(
+        tags.iter()
+            .filter_map(|t| t.commit.as_deref())
+            .filter(|c| is_unpushed(c)),
+    );
+    tips.extend(head);
+    let out = if tips.is_empty() {
+        Vec::new()
+    } else {
+        let mut input = String::new();
+        for oid in tips {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        for oid in &pushed.tips {
+            input.push('^');
+            input.push_str(oid);
+            input.push('\n');
+        }
+        git.run_with_input(repo, ["rev-list", "--parents", "--stdin"], input.as_bytes())?
+    };
     let out = String::from_utf8_lossy(&out);
     let graph = Graph::parse(&out);
 
@@ -134,24 +188,7 @@ pub(crate) fn unpushed_findings(
                 );
             }
         }
-        let tagged: Vec<String> = tags
-            .iter()
-            .filter_map(|(name, oid)| {
-                let n = graph.reachable(oid).len();
-                (n > 0).then(|| format!("{name} ({})", commits(n)))
-            })
-            .collect();
-        if !tagged.is_empty() {
-            let message = match tagged.len() {
-                1 => "1 tag on commits no remote has".to_string(),
-                n => format!("{n} tags on commits no remote has"),
-            };
-            findings.push(
-                Finding::new(FindingKind::UnpushedTags, Level::AtRisk, message)
-                    .details(tagged)
-                    .evidence("git log --oneline --tags --not --remotes"),
-            );
-        }
+        findings.extend(tag_findings(tags, pushed, &graph));
     }
     if let Some(head) = head {
         let on_branches: HashSet<&str> = branches
@@ -176,6 +213,55 @@ pub(crate) fn unpushed_findings(
         }
     }
     Ok(findings)
+}
+
+/// Tags with unpushed commits are At risk. Other tags count as pushed only when the server
+/// has the same name pointing at the same object; offline that's unknown, so Not verified.
+fn tag_findings(tags: &[Tag], pushed: &Pushed, graph: &Graph) -> Vec<Finding> {
+    let mut at_risk = Vec::new();
+    let mut unverified = Vec::new();
+    for tag in tags {
+        let n = tag
+            .commit
+            .as_deref()
+            .map_or(0, |c| graph.reachable(c).len());
+        if n > 0 {
+            at_risk.push(format!("{} ({})", tag.name, commits(n)));
+            continue;
+        }
+        match &pushed.tags {
+            Some(server) if server.get(&tag.name) == Some(&tag.oid) => {}
+            Some(_) => at_risk.push(format!("{} (not on the server)", tag.name)),
+            None => unverified.push(tag.name.clone()),
+        }
+    }
+    let mut findings = Vec::new();
+    if !at_risk.is_empty() {
+        let message = match at_risk.len() {
+            1 => "1 tag on commits no remote has".to_string(),
+            n => format!("{n} tags on commits no remote has"),
+        };
+        findings.push(
+            Finding::new(FindingKind::UnpushedTags, Level::AtRisk, message)
+                .details(at_risk)
+                .evidence("git log --oneline --tags --not --remotes"),
+        );
+    }
+    if !unverified.is_empty() {
+        let message = format!(
+            "{} reposafe can't confirm were pushed; tags are checked against the server in online mode",
+            match unverified.len() {
+                1 => "1 tag".to_string(),
+                n => format!("{n} tags"),
+            }
+        );
+        findings.push(
+            Finding::new(FindingKind::UnpushedTags, Level::NotVerified, message)
+                .details(unverified)
+                .evidence("git ls-remote --tags"),
+        );
+    }
+    findings
 }
 
 fn commits(n: usize) -> String {
@@ -230,17 +316,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_refs_and_peels_annotated_tags() {
-        let refs = Refs::parse(
+    fn parses_refs_and_keeps_every_tag() {
+        let (refs, unpeeled) = Refs::parse(
             "a1 commit   refs/heads/feature/x\n\
              t1 tag c1 commit refs/tags/v1\n\
              t2 tag e1 tree refs/tags/tree-tag\n\
              b1 blob   refs/tags/blob-tag\n\
+             t3 tag t1 tag refs/tags/nested\n\
              r1 commit   refs/remotes/origin/main\n",
         );
+        let tag = |name: &str, oid: &str, commit: Option<&str>| Tag {
+            name: name.into(),
+            oid: oid.into(),
+            commit: commit.map(Into::into),
+        };
         assert_eq!(refs.branches, vec![("feature/x".into(), "a1".into())]);
-        assert_eq!(refs.tags, vec![("v1".into(), "c1".into())]);
+        assert_eq!(
+            refs.tags,
+            vec![
+                tag("v1", "t1", Some("c1")),
+                tag("tree-tag", "t2", None),
+                tag("blob-tag", "b1", None),
+                tag("nested", "t3", None),
+            ]
+        );
+        assert_eq!(unpeeled, vec![3]);
         assert_eq!(refs.remote_tips, vec!["r1"]);
+    }
+
+    /// Simulates a Git that peels `%(*objectname)` only one level, leaving a tag of a tag.
+    #[test]
+    fn peels_nested_tags_that_old_git_leaves_unpeeled() {
+        use crate::fixture::{Fixture, git};
+        let fx = Fixture::new();
+        let repo = fx.repo("nested");
+        git(&repo, &["tag", "-a", "-m", "inner", "inner"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "advice.nestedTag=false",
+                "tag",
+                "-a",
+                "-m",
+                "outer",
+                "outer",
+                "inner",
+            ],
+        );
+        let outer = git(&repo, &["rev-parse", "outer"]);
+        let inner = git(&repo, &["rev-parse", "inner"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let (mut refs, unpeeled) = Refs::parse(&format!(
+            "{} tag {} tag refs/tags/outer\n",
+            outer.trim(),
+            inner.trim()
+        ));
+        refs.peel(&Git::detect().unwrap(), &repo, &unpeeled)
+            .unwrap();
+        assert_eq!(refs.tags[0].commit.as_deref(), Some(head.trim()));
     }
 
     #[test]

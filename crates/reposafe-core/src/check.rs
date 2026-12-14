@@ -6,7 +6,7 @@ use crate::gitdir::GitDirs;
 use crate::index;
 use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
-use crate::refs::{RefCheck, Refs, unpushed_findings};
+use crate::refs::{Pushed, RefCheck, Refs, unpushed_findings};
 
 /// Runs every check on one repo. Never fails: problems become findings.
 pub fn check_repo(git: &Git, location: RepoLocation) -> RepoReport {
@@ -168,7 +168,8 @@ fn run_checks(
             detached_head: detached_head.as_deref(),
             shared_refs: !dirs.as_ref().is_some_and(GitDirs::is_linked_worktree),
         };
-        findings.extend(unpushed_findings(git, path, &refs, check)?);
+        let pushed = Pushed::offline(&refs);
+        findings.extend(unpushed_findings(git, path, &refs, &pushed, check)?);
     } else {
         findings.push(
             Finding::new(
