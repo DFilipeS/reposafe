@@ -11,6 +11,7 @@ use std::{env, fs};
 use toml_edit::{Document, Item, Table, TableLike};
 
 use crate::acknowledge::Acknowledgement;
+use crate::ignored::IgnoredFilesOptions;
 use crate::model::FindingKind;
 use crate::walk::WalkOptions;
 
@@ -187,6 +188,17 @@ impl Settings {
             options.skip_names.extend(names);
         }
         options
+    }
+
+    /// The ignored-files options with the built-in rebuildable list extended, or replaced, by
+    /// `[ignored_files]`.
+    pub fn ignored_files_options(&self) -> IgnoredFilesOptions {
+        let patterns = self.ignored_files.rebuildable.iter().cloned();
+        if self.ignored_files.replace {
+            IgnoredFilesOptions::default().replace_rebuildable(patterns)
+        } else {
+            IgnoredFilesOptions::default().extend_rebuildable(patterns)
+        }
     }
 }
 

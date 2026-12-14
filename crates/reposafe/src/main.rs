@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::Parser;
 use reposafe_core::{
-    Git, IgnoredFilesOptions, Level, RepoReport, ScanEvent, ScanOptions, Settings, WalkError,
-    apply_acknowledgements, settings,
+    Git, Level, RepoReport, ScanEvent, ScanOptions, Settings, WalkError, apply_acknowledgements,
+    settings,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -137,7 +137,8 @@ fn run(cli: &Cli) -> Result<u8, String> {
             ..settings.walk_options()
         },
         workers: cli.jobs.map_or(0, NonZeroUsize::get),
-        ignored_files: IgnoredFilesOptions::default()
+        ignored_files: settings
+            .ignored_files_options()
             .extend_rebuildable(cli.rebuildable.iter().cloned()),
     };
     let mut outcome = collect(reposafe_core::scan(git.clone(), options));

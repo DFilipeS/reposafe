@@ -574,3 +574,31 @@ fn unreadable_is_acknowledged_only_when_named() {
     assert_eq!(run_with("['all']"), Some(1));
     assert_eq!(run_with("['all', 'unreadable']"), Some(0));
 }
+
+#[test]
+fn ignored_files_settings_extend_or_replace_the_rebuildable_list() {
+    let fx = Fixture::new();
+    let repo = fx.repo("local");
+    write(&repo, ".gitignore", ".env\n*.sqlite\nnode_modules/\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore"]);
+    git(&repo, &["push", "-q"]);
+    write(&repo, ".env", "SECRET=1\n");
+    write(&repo, "app.sqlite", "x");
+    write(&repo, "node_modules/a/index.js", "x");
+    let root = fx.scan_root.to_str().unwrap();
+    let details = |text: &str| {
+        let file = config(&fx, text);
+        let (report, code, stderr) = scan(&["--config", file.to_str().unwrap(), root]);
+        assert_eq!(code, 0, "{stderr}");
+        report["repos"][0]["findings"][0]["details"].clone()
+    };
+    assert_eq!(
+        details("[ignored_files]\nrebuildable = ['*.sqlite']"),
+        serde_json::json!([".env"])
+    );
+    assert_eq!(
+        details("[ignored_files]\nreplace = true\nrebuildable = ['*.sqlite']"),
+        serde_json::json!([".env", "node_modules/"])
+    );
+}
