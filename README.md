@@ -201,6 +201,7 @@ Acknowledged findings never disappear. The text report and the JSON report still
 - The same-disk check for remotes on Windows (volume serial numbers, junctions, `subst`, mount points) was written without a Windows machine to test the unusual setups.
 - Edge cases that need deliberate tampering inside `.git`, or mounts at the filesystem root, are out of scope.
 - The builds are unsigned and only the three targets above exist.
+- Opening a terminal in an untrusted repository from the desktop app runs your shell's prompt hooks there. For example, a git-aware prompt runs git in that repository.
 
 ## License
 
