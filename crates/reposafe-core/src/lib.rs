@@ -1,11 +1,17 @@
 //! Scanner and checks behind reposafe.
 
+pub mod check;
 #[cfg(feature = "fixture")]
 pub mod fixture;
 pub mod git;
 pub mod model;
+pub mod scan;
+pub mod walk;
 
+pub use check::check_repo;
 pub use git::{Git, GitError, GitVersion};
 pub use model::{
     Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport, ScanEvent, WalkError,
 };
+pub use scan::{ScanOptions, scan};
+pub use walk::WalkOptions;

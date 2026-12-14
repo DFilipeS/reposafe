@@ -1,0 +1,169 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use reposafe_core::fixture::{Fixture, git};
+use reposafe_core::walk::walk;
+use reposafe_core::{RepoKind, WalkOptions};
+
+fn found(roots: &[PathBuf]) -> Vec<(PathBuf, RepoKind)> {
+    let repos = Mutex::new(Vec::new());
+    walk(
+        roots,
+        &WalkOptions::default(),
+        |loc| repos.lock().unwrap().push((loc.path, loc.kind)),
+        |err| panic!("walk error: {err:?}"),
+    );
+    let mut repos = repos.into_inner().unwrap();
+    repos.sort();
+    repos
+}
+
+#[test]
+fn finds_nested_repos_inside_working_trees() {
+    let fx = Fixture::new();
+    let outer = fx.repo("outer");
+    let inner = fx.repo("outer/libs/inner");
+    let deeper = fx.repo("outer/libs/inner/vendor/deeper");
+    let sibling = fx.repo("sibling");
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![
+            (outer, RepoKind::WorkTree),
+            (inner, RepoKind::WorkTree),
+            (deeper, RepoKind::WorkTree),
+            (sibling, RepoKind::WorkTree),
+        ]
+    );
+}
+
+#[test]
+fn finds_bare_repos_but_not_git_internals() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let bare = fx.scan_root.join("mirror.git");
+    git(
+        &fx.scan_root,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![(repo, RepoKind::WorkTree), (bare, RepoKind::Bare)]
+    );
+}
+
+#[test]
+fn finds_linked_worktrees_by_their_git_file() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let worktree = fx.scan_root.join("app-feature");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    assert!(worktree.join(".git").is_file());
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![(repo, RepoKind::WorkTree), (worktree, RepoKind::GitFile)]
+    );
+}
+
+#[test]
+fn finds_submodules_but_not_the_repos_inside_git_modules() {
+    let fx = Fixture::new();
+    let lib = fx.repo("lib");
+    let app = fx.repo("app");
+    git(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    assert!(app.join(".git/modules/vendor/lib/HEAD").is_file());
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![
+            (app.clone(), RepoKind::WorkTree),
+            (app.join("vendor/lib"), RepoKind::GitFile),
+            (lib, RepoKind::WorkTree),
+        ]
+    );
+}
+
+#[test]
+fn skips_default_skip_list() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    fx.repo("app/node_modules/dep");
+    fx.repo("app/target/debug/build/thing");
+    fx.repo("app/.venv/src/pkg");
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![(repo, RepoKind::WorkTree)]
+    );
+}
+
+#[test]
+fn a_root_named_like_a_skipped_folder_is_still_scanned() {
+    let fx = Fixture::new();
+    let repo = fx.repo("target");
+    assert_eq!(
+        found(std::slice::from_ref(&repo)),
+        vec![(repo, RepoKind::WorkTree)]
+    );
+}
+
+#[test]
+fn overlapping_roots_report_each_repo_once() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    assert_eq!(
+        found(&[fx.scan_root.clone(), repo.clone()]),
+        vec![(repo, RepoKind::WorkTree)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn does_not_follow_symlinks() {
+    let fx = Fixture::new();
+    let outside = fx.remotes.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    git(&outside, &["init", "-q"]);
+    std::os::unix::fs::symlink(&outside, fx.scan_root.join("link")).unwrap();
+    let repo = fx.repo("app");
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![(repo, RepoKind::WorkTree)]
+    );
+}
+
+#[test]
+fn unreadable_folder_is_reported() {
+    let fx = Fixture::new();
+    let missing = fx.scan_root.join("missing");
+    let errors = Mutex::new(Vec::new());
+    walk(
+        std::slice::from_ref(&missing),
+        &WalkOptions::default(),
+        |_| {},
+        |err| errors.lock().unwrap().push(err),
+    );
+    let errors = errors.into_inner().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].path.as_deref(), Some(missing.as_path()));
+    let _ = fs::remove_dir_all(&missing);
+}
