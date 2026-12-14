@@ -53,13 +53,13 @@ struct Cli {
     #[arg(long)]
     offline: bool,
 
-    /// Seconds to wait for each server
-    #[arg(long, value_name = "SECS", default_value_t = NetworkOptions::default().timeout.as_secs_f64())]
-    network_timeout: f64,
+    /// Seconds to wait for each server [default: 15, or `network.timeout_secs` in the config]
+    #[arg(long, value_name = "SECS")]
+    network_timeout: Option<f64>,
 
-    /// Servers to ask at once on the same host
-    #[arg(long, value_name = "N", default_value_t = NonZeroUsize::new(NetworkOptions::default().per_host_limit).unwrap())]
-    per_host_limit: NonZeroUsize,
+    /// Servers to ask at once on the same host [default: 4, or `network.per_host_limit`]
+    #[arg(long, value_name = "N")]
+    per_host_limit: Option<NonZeroUsize>,
 
     /// Repos to check at once [default: one per CPU]
     #[arg(short, long, value_name = "N")]
@@ -153,14 +153,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
             .ignored_files_options()
             .extend_rebuildable(cli.rebuildable.iter().cloned()),
 
-        network: NetworkOptions {
-            offline: cli.offline,
-            timeout: Duration::try_from_secs_f64(cli.network_timeout)
-                .ok()
-                .filter(|t| !t.is_zero() && Instant::now().checked_add(*t).is_some())
-                .ok_or("--network-timeout must be a positive number of seconds this system can count to")?,
-            per_host_limit: cli.per_host_limit.get(),
-        },
+        network: network_options(cli, &settings)?,
     };
     let mut outcome = collect(reposafe_core::scan(git.clone(), options));
     let file = settings.file.as_deref().map(|f| f.display().to_string());
@@ -188,6 +181,28 @@ fn run(cli: &Cli) -> Result<u8, String> {
         print_text(cli.all, &outcome).map_err(|e| e.to_string())?;
     }
     Ok(code)
+}
+
+/// The config file's `[network]` settings, overridden by flags.
+fn network_options(cli: &Cli, settings: &Settings) -> Result<NetworkOptions, String> {
+    let mut options = settings.network_options();
+    options.offline = cli.offline;
+    if let Some(secs) = cli.network_timeout {
+        options.timeout = Duration::try_from_secs_f64(secs)
+            .ok()
+            .filter(|t| !t.is_zero())
+            .ok_or("--network-timeout must be a positive number of seconds")?;
+    }
+    if let Some(limit) = cli.per_host_limit {
+        options.per_host_limit = limit.get();
+    }
+    if Instant::now().checked_add(options.timeout).is_none() {
+        return Err(format!(
+            "a network timeout of {}s is longer than this system can count",
+            options.timeout.as_secs()
+        ));
+    }
+    Ok(options)
 }
 
 fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {

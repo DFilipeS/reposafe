@@ -13,6 +13,7 @@ use toml_edit::{Document, Item, Table, TableLike};
 use crate::acknowledge::Acknowledgement;
 use crate::ignored::IgnoredFilesOptions;
 use crate::model::FindingKind;
+use crate::network::NetworkOptions;
 use crate::walk::WalkOptions;
 
 /// A setting is wrong or the file can't be read or written.
@@ -61,7 +62,7 @@ pub struct IgnoredFilesSettings {
     pub replace: bool,
 }
 
-/// Not read by any check yet: stage 4 uses it for `git ls-remote`.
+/// How reposafe talks to servers with `git ls-remote`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkSettings {
     pub timeout_secs: u64,
@@ -188,6 +189,15 @@ impl Settings {
             options.skip_names.extend(names);
         }
         options
+    }
+
+    /// The network options from `[network]`, online by default.
+    pub fn network_options(&self) -> NetworkOptions {
+        NetworkOptions {
+            timeout: std::time::Duration::from_secs(self.network.timeout_secs),
+            per_host_limit: self.network.per_host_limit,
+            ..NetworkOptions::default()
+        }
     }
 
     /// The ignored-files options with the built-in rebuildable list extended, or replaced, by

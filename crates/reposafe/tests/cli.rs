@@ -785,3 +785,65 @@ fn ssh_keeps_your_command_and_never_prompts() {
         assert!(log.contains("prompt: 0"), "{log}");
     });
 }
+
+#[test]
+fn network_settings_come_from_the_config_and_flags_win() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("slow");
+        let hang = reposafe_core::fixture::Hang::new();
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("{}slow.git", hang.base),
+            ],
+        );
+        let root = fx.scan_root.to_str().unwrap();
+        let file = config(&fx, "[network]\ntimeout_secs = 1\nper_host_limit = 1\n");
+        let file = file.to_str().unwrap();
+
+        let start = std::time::Instant::now();
+        let out = run(&["--config", file, root]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stdout(&out).contains("timed out after 1s"), "{out:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+        let out = run(&["--config", file, "--network-timeout", "2", root]);
+        assert!(stdout(&out).contains("timed out after 2s"), "{out:?}");
+
+        let huge = config(&fx, "[network]\ntimeout_secs = 18446744073709551615\n");
+        let out = run(&["--config", huge.to_str().unwrap(), root]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+    });
+}
+
+#[test]
+fn acknowledgements_cover_online_findings_and_offline() {
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let root = fx.scan_root.to_str().unwrap();
+
+        let file = acknowledging(&fx, &repo, "['offline']");
+        let (report, code, _) = scan(&["--config", &file, "--offline", root]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["summary"]["acknowledged"], 1);
+
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &reposafe_core::fixture::refused_url(),
+            ],
+        );
+        let file = acknowledging(&fx, &repo, "['remoteUnreachable', 'unpushedCommits']");
+        let (report, code, _) = scan(&["--config", &file, root]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["repos"][0]["verdict"], "acknowledged");
+    });
+}
