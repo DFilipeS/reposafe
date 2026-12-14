@@ -1,5 +1,7 @@
 //! Scanner and checks behind reposafe.
 
+#[cfg(feature = "fixture")]
+pub mod fixture;
 pub mod git;
 pub mod model;
 

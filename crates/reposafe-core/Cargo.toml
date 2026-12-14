@@ -7,9 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+dunce = { version = "1.0.5", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
+tempfile = { version = "3.27.0", optional = true }
 tracing = "0.1.44"
 
+[features]
+# Builders for real Git repos in temp folders, for tests and benchmarks.
+fixture = ["dep:tempfile", "dep:dunce"]
+
 [dev-dependencies]
+reposafe-core = { path = ".", features = ["fixture"] }
 serde_json = "1.0.157"
