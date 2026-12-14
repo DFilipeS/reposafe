@@ -178,3 +178,14 @@ fn the_per_host_limit_covers_every_port_of_a_host() {
         );
     });
 }
+
+#[test]
+fn a_timeout_too_long_for_the_clock_is_an_error_not_a_panic() {
+    within(Duration::from_secs(20), || {
+        let hang = Hang::new();
+        let status = network(Duration::MAX, 4).status(&format!("{}x.git", hang.base));
+        assert_eq!(status.state, RemoteState::Unreachable);
+        let message = status.message.as_deref().unwrap_or("");
+        assert!(message.contains("timeout"), "{message}");
+    });
+}

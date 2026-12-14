@@ -157,8 +157,8 @@ fn run(cli: &Cli) -> Result<u8, String> {
             offline: cli.offline,
             timeout: Duration::try_from_secs_f64(cli.network_timeout)
                 .ok()
-                .filter(|t| !t.is_zero())
-                .ok_or("--network-timeout must be a positive number of seconds")?,
+                .filter(|t| !t.is_zero() && Instant::now().checked_add(*t).is_some())
+                .ok_or("--network-timeout must be a positive number of seconds this system can count to")?,
             per_host_limit: cli.per_host_limit.get(),
         },
     };

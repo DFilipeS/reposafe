@@ -730,7 +730,12 @@ fn network_flags_set_the_timeout_and_reject_zero() {
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("timed out after 1s"), "{text}");
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
-        for bad in [["--network-timeout", "0"], ["--per-host-limit", "0"]] {
+        for bad in [
+            ["--network-timeout", "0"],
+            ["--network-timeout", "1e19"],
+            ["--network-timeout", "inf"],
+            ["--per-host-limit", "0"],
+        ] {
             assert_eq!(scan_code(&bad, &fx.scan_root).0, 3, "{bad:?}");
         }
     });

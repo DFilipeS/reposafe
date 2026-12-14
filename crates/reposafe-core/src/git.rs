@@ -283,7 +283,12 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
         cmd,
         windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
     );
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("a timeout of {timeout:?} is too long for this system's clock"),
+        )
+    })?;
     let mut child = cmd.spawn()?;
     // Dropped on return, which ends anything the call left running.
     #[cfg(windows)]
