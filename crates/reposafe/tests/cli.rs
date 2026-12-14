@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use reposafe_core::fixture::{Fixture, git, write};
@@ -10,7 +10,31 @@ fn reposafe(args: &[&str]) -> Command {
     cmd.args(args)
         .env("NO_COLOR", "1")
         .env_remove("REPOSAFE_LOG");
+    with_home(
+        &mut cmd,
+        &Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-home"),
+    );
     cmd
+}
+
+/// Points every variable that names the home or config folder at `home`, so no test reads the
+/// config file of whoever runs it.
+fn with_home(cmd: &mut Command, home: &Path) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join("AppData/Roaming"));
+}
+
+fn default_config_file(home: &Path) -> PathBuf {
+    let dir = if cfg!(windows) {
+        home.join("AppData/Roaming")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.join(".config")
+    };
+    dir.join("reposafe/config.toml")
 }
 
 fn run(args: &[&str]) -> Output {
@@ -267,4 +291,221 @@ fn nested_and_worktree_repos_are_reported_separately() {
             (s(&worktree), "gitFile".into(), "atRisk".into()),
         ]
     );
+}
+
+fn config(fx: &Fixture, text: &str) -> PathBuf {
+    let file = fx.remotes.join("config.toml");
+    fs::write(&file, text).unwrap();
+    file
+}
+
+/// Single quotes are TOML literal strings, so Windows paths need no escaping.
+fn q(path: &Path) -> String {
+    format!("'{}'", path.display())
+}
+
+fn scan(args: &[&str]) -> (Value, i32, String) {
+    let out = run(&[&["--json"], args].concat());
+    let value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("bad JSON ({e}): {out:?}"));
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (value, out.status.code().unwrap(), stderr)
+}
+
+fn repo_paths(report: &Value) -> Vec<String> {
+    report["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn roots_come_from_the_config_and_the_command_line_wins() {
+    let fx = Fixture::new();
+    fx.repo("a");
+    let file = config(&fx, &format!("roots = [{}]\n", q(&fx.scan_root)));
+    let file = file.to_str().unwrap();
+    let (report, code, _) = scan(&["--config", file]);
+    assert_eq!((code, &report["summary"]["repos"]), (0, &1.into()));
+    assert_eq!(report["roots"][0], fx.scan_root.to_str().unwrap());
+
+    let other = Fixture::new();
+    other.repo("x");
+    other.repo("y");
+    let other_root = other.scan_root.to_str().unwrap();
+    let (report, _, _) = scan(&["--config", file, other_root]);
+    assert_eq!(report["summary"]["repos"], 2);
+
+    let missing = config(&fx, "roots = ['/definitely/not/here']\n");
+    let (_, code, stderr) = scan(&["--config", missing.to_str().unwrap(), other_root]);
+    assert_eq!(code, 0, "the flag replaces the file's roots: {stderr}");
+}
+
+#[test]
+fn no_roots_anywhere_exits_3_and_says_where_to_set_them() {
+    let fx = Fixture::new();
+    let file = config(&fx, "");
+    let out = run(&["--config", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no folders to scan") && stderr.contains("roots"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_config_in_the_os_folder_is_used_and_tilde_means_home() {
+    let fx = Fixture::new();
+    fx.repo("a");
+    // The fixture's scan folder is `<base>/scan`, so `~/scan` is it when home is `<base>`.
+    let home = fx.scan_root.parent().unwrap().to_path_buf();
+    let file = default_config_file(&home);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "roots = ['~/scan']\n").unwrap();
+    let mut cmd = reposafe(&["--json"]);
+    with_home(&mut cmd, &home);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["roots"][0], fx.scan_root.to_str().unwrap());
+    assert_eq!(report["summary"]["repos"], 1);
+}
+
+#[test]
+fn a_broken_or_unknown_setting_exits_3_with_file_line_and_key() {
+    let fx = Fixture::new();
+    let root = fx.scan_root.to_str().unwrap();
+    let file = config(&fx, "roots = []\n\n[walk]\nskpi = []\n");
+    let out = run(&["--config", file.to_str().unwrap(), root]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("{}:4:", file.display())) && stderr.contains("walk.skpi"),
+        "{stderr}"
+    );
+
+    let out = run(&[
+        "--config",
+        fx.remotes.join("nope.toml").to_str().unwrap(),
+        root,
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("can't read"));
+}
+
+#[test]
+fn walk_skip_extends_the_built_in_names_unless_replaced() {
+    let fx = Fixture::new();
+    let dropbox = fx.repo("Dropbox/x");
+    let cached = fx.repo("node_modules/y");
+    let plain = fx.repo("plain");
+    let root = fx.scan_root.to_str().unwrap();
+    let paths = |text: &str| {
+        let file = config(&fx, text);
+        let (report, code, stderr) = scan(&["--config", file.to_str().unwrap(), root]);
+        assert_eq!(code, 0, "{stderr}");
+        repo_paths(&report)
+    };
+    let s = |p: &PathBuf| p.to_str().unwrap().to_string();
+    assert_eq!(paths(""), [s(&dropbox), s(&plain)]);
+    assert_eq!(paths("[walk]\nskip = ['Dropbox']"), [s(&plain)]);
+    assert_eq!(
+        paths("[walk]\nreplace = true\nskip = ['Dropbox']"),
+        [s(&cached), s(&plain)]
+    );
+}
+
+fn acknowledging(fx: &Fixture, repo: &Path, findings: &str) -> String {
+    let file = config(
+        fx,
+        &format!(
+            "[[acknowledge]]\npath = {}\nfindings = {findings}\nreason = 'review only'\n",
+            q(repo)
+        ),
+    );
+    file.to_str().unwrap().to_string()
+}
+
+#[test]
+fn an_acknowledged_repo_exits_0_but_is_still_listed_with_its_reason() {
+    let fx = Fixture::new();
+    let repo = fx.local_repo("clone");
+    let file = acknowledging(&fx, &repo, "['noRemote']");
+    let root = fx.scan_root.to_str().unwrap();
+
+    let out = run(&["--config", &file, root]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("{} (main): acknowledged", repo.display())),
+        "{text}"
+    );
+    assert!(text.contains("acknowledged: review only"), "{text}");
+    assert!(text.contains("1 acknowledged"), "{text}");
+
+    let (report, code, _) = scan(&["--config", &file, root]);
+    assert_eq!(code, 0);
+    assert_eq!(report["summary"]["acknowledged"], 1);
+    assert_eq!(report["summary"]["atRisk"], 0);
+    assert_eq!(report["repos"][0]["verdict"], "acknowledged");
+    assert_eq!(report["repos"][0]["findings"][0]["kind"], "noRemote");
+    assert_eq!(
+        report["repos"][0]["findings"][0]["acknowledged"],
+        "review only"
+    );
+}
+
+#[test]
+fn a_new_finding_kind_on_an_acknowledged_repo_still_exits_1() {
+    let fx = Fixture::new();
+    let repo = fx.local_repo("clone");
+    write(&repo, "new.txt", "x");
+    let file = acknowledging(&fx, &repo, "['noRemote']");
+    let (report, code, _) = scan(&["--config", &file, fx.scan_root.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(report["repos"][0]["verdict"], "atRisk");
+    let findings = report["repos"][0]["findings"].as_array().unwrap();
+    let ack =
+        |kind: &str| findings.iter().find(|f| f["kind"] == kind).unwrap()["acknowledged"].clone();
+    assert_eq!(ack("noRemote"), "review only");
+    assert_eq!(ack("untracked"), Value::Null);
+}
+
+#[test]
+fn an_entry_that_matches_no_repo_warns_on_stderr_and_changes_nothing() {
+    let fx = Fixture::new();
+    fx.repo("a");
+    let gone = fx.scan_root.join("gone");
+    let file = acknowledging(&fx, &gone, "['all']");
+    let (report, code, stderr) = scan(&["--config", &file, fx.scan_root.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("warning") && stderr.contains(&gone.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unreadable_is_acknowledged_only_when_named() {
+    let fx = Fixture::new();
+    let repo = fx.repo("theirs");
+    let empty_config = fx.remotes.join("empty.gitconfig");
+    fs::write(&empty_config, "").unwrap();
+    let run_with = |findings: &str| {
+        let file = acknowledging(&fx, &repo, findings);
+        reposafe(&["--config", &file, fx.scan_root.to_str().unwrap()])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(run_with("['all']"), Some(1));
+    assert_eq!(run_with("['all', 'unreadable']"), Some(0));
 }
