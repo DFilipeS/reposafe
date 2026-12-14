@@ -58,13 +58,13 @@ impl Default for WalkOptions {
 }
 
 impl WalkOptions {
+    /// A skip-listed folder that is itself a repo is still scanned.
     fn skips(&self, path: &Path) -> bool {
-        if let Some(name) = path.file_name()
-            && self.skip_names.iter().any(|s| s == name)
-        {
-            return true;
-        }
-        self.skip_paths.iter().any(|skip| same_path(skip, path))
+        let listed = path
+            .file_name()
+            .is_some_and(|name| self.skip_names.iter().any(|s| s == name))
+            || self.skip_paths.iter().any(|skip| same_path(skip, path));
+        listed && !path.join(".git").exists() && !is_bare_repo(path)
     }
 }
 

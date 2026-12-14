@@ -117,6 +117,29 @@ fn skips_default_skip_list() {
 }
 
 #[test]
+fn repos_named_like_skipped_folders_are_still_scanned() {
+    let fx = Fixture::new();
+    let target = fx.repo("target");
+    let node_modules = fx.repo("node_modules");
+    let myproj = fx.repo("myproj");
+    let bare = fx.scan_root.join(".venv");
+    git(
+        &fx.scan_root,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    fx.repo("myproj/target/debug/build/thing");
+    assert_eq!(
+        found(std::slice::from_ref(&fx.scan_root)),
+        vec![
+            (bare, RepoKind::Bare),
+            (myproj, RepoKind::WorkTree),
+            (node_modules, RepoKind::WorkTree),
+            (target, RepoKind::WorkTree),
+        ]
+    );
+}
+
+#[test]
 fn a_root_named_like_a_skipped_folder_is_still_scanned() {
     let fx = Fixture::new();
     let repo = fx.repo("target");
