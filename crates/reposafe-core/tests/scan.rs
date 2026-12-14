@@ -636,3 +636,26 @@ fn a_cancelled_scan_ends_its_running_server_calls() {
         }
     });
 }
+
+#[test]
+fn cancel_ends_a_git_call_that_is_reading_its_input() {
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    let cancel = reposafe_core::Cancel::new();
+    let git_ = Git::detect().unwrap().with_cancel(cancel.clone());
+    let input = "HEAD\n".repeat(500_000);
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel.cancel();
+    });
+    let start = std::time::Instant::now();
+    let result = git_.run_with_input(&repo, ["cat-file", "--batch-check"], input.as_bytes());
+    canceller.join().unwrap();
+    assert!(
+        matches!(result, Err(reposafe_core::GitError::Cancelled { .. })),
+        "{:?} after {:?}",
+        result.map(|out| out.len()),
+        start.elapsed()
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}

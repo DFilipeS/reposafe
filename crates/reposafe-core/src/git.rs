@@ -294,9 +294,9 @@ impl Git {
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(repo = ?repo, args = %shown, "git");
-        let watched = call.timeout.is_some() || (self.cancel.can_fire() && call.input.is_none());
+        let watched = call.timeout.is_some() || self.cancel.can_fire();
         let waited = if watched {
-            spawn_watched(&mut cmd, call.timeout, &self.cancel)
+            spawn_watched(&mut cmd, call.input, call.timeout, &self.cancel)
         } else {
             spawn_and_wait(&mut cmd, call.input).map(Waited::Done)
         }
@@ -344,13 +344,14 @@ enum Waited {
 /// Runs `cmd` and returns its output, or `None` after killing it when `timeout` passes first.
 #[cfg(all(test, unix))]
 fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
-    spawn_watched(cmd, Some(timeout), &Cancel::default()).map(|w| match w {
+    spawn_watched(cmd, None, Some(timeout), &Cancel::default()).map(|w| match w {
         Waited::Done(output) => Some(output),
         _ => None,
     })
 }
 
-/// Runs `cmd` and returns its output, killing it when `timeout` passes or `cancel` fires first.
+/// Runs `cmd` with `input` on its stdin and returns its output, killing it when `timeout`
+/// passes or `cancel` fires first.
 ///
 /// Waits for stdout and stderr to close rather than for the process, because only reader
 /// threads can wait with a deadline. The kill reaches every process the call started, such as
@@ -358,6 +359,7 @@ fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<O
 /// Otherwise a helper waiting on a silent server would live on and keep the pipes open.
 fn spawn_watched(
     cmd: &mut Command,
+    input: Option<&[u8]>,
     timeout: Option<Duration>,
     cancel: &Cancel,
 ) -> std::io::Result<Waited> {
@@ -412,6 +414,15 @@ fn spawn_watched(
             let _ = tx.send((is_stdout, result.map(|_| buf)));
         });
     };
+    // Its own thread, so a large output can't deadlock against a large input. Killing the
+    // process breaks the pipe, which ends the thread.
+    let writer = match (input, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => {
+            let input = input.to_vec();
+            Some(std::thread::spawn(move || stdin.write_all(&input)))
+        }
+        _ => None,
+    };
     read(child.stdout.take().map(|p| Box::new(p) as _), true);
     read(child.stderr.take().map(|p| Box::new(p) as _), false);
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -441,6 +452,12 @@ fn spawn_watched(
         std::thread::sleep(pause.min(next_wake().saturating_duration_since(Instant::now())));
         pause = (pause * 2).min(Duration::from_millis(20));
     };
+    if let Some(Ok(Err(err))) = writer.map(std::thread::JoinHandle::join) {
+        // Git may exit before reading everything, such as on an error it reports itself.
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(err);
+        }
+    }
     Ok(Waited::Done(Output {
         status,
         stdout,
