@@ -446,8 +446,13 @@ fn unlinked_worktrees(
     dirs: &GitDirs,
     findings: &mut Vec<Finding>,
 ) -> Result<Vec<(String, String)>, GitError> {
-    let Ok(entries) = std::fs::read_dir(dirs.common_dir.join("worktrees")) else {
-        return Ok(Vec::new());
+    let entries = match std::fs::read_dir(dirs.common_dir.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            findings.push(unreadable_worktree("worktrees", &err.to_string()));
+            return Ok(Vec::new());
+        }
     };
     let mut deleted = Vec::new();
     for entry in entries {

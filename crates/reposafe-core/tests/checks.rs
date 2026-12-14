@@ -1389,3 +1389,27 @@ fn files_in_a_gitlink_folder_without_a_repo_are_at_risk() {
         assert_eq!(kinds(&report), vec![FindingKind::Untracked], "{name}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_worktrees_folder_is_at_risk() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let (repo, _) = repo_with_deleted_worktree(&fx, "locked");
+    let worktrees = repo.join(".git/worktrees");
+    fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o111)).unwrap();
+    let readable = fs::read_dir(&worktrees).is_ok();
+    let report = (!readable).then(|| check(&repo, RepoKind::WorkTree));
+    fs::set_permissions(&worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+    let Some(report) = report else {
+        eprintln!("skipped: running as a user who can read any folder");
+        return;
+    };
+    let f = finding(&report, FindingKind::Unreadable);
+    assert_eq!(f.level, Level::AtRisk);
+    assert!(
+        f.message.starts_with("Couldn't read linked worktree entry"),
+        "{}",
+        f.message
+    );
+}
