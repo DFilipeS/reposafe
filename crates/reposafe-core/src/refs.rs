@@ -20,6 +20,8 @@ pub(crate) struct Refs {
     /// `(name, commit)`, sorted by name.
     branches: Vec<(String, String)>,
     tags: Vec<Tag>,
+    /// `refs/replace/*` refs with the commit each points at, if it is one.
+    replacements: Vec<(String, Option<String>)>,
     remote_tips: Vec<String>,
 }
 
@@ -33,6 +35,7 @@ impl Refs {
                 "refs/heads",
                 "refs/tags",
                 "refs/remotes",
+                "refs/replace",
             ],
         )?;
         let (mut refs, unpeeled) = Self::parse(&String::from_utf8_lossy(&out));
@@ -72,6 +75,8 @@ impl Refs {
                     oid: oid.to_string(),
                     commit,
                 });
+            } else if name.starts_with("refs/replace/") {
+                refs.replacements.push((name.to_string(), commit));
             } else if let Some(commit) = commit {
                 match name.strip_prefix("refs/heads/") {
                     Some(branch) => refs.branches.push((branch.to_string(), commit)),
@@ -154,6 +159,14 @@ pub(crate) fn unpushed_findings(
             .filter(|c| is_unpushed(c)),
     );
     tips.extend(head);
+    if check.shared_refs {
+        tips.extend(
+            refs.replacements
+                .iter()
+                .filter_map(|(_, c)| c.as_deref())
+                .filter(|c| is_unpushed(c)),
+        );
+    }
     let out = if tips.is_empty() {
         Vec::new()
     } else {
@@ -188,6 +201,7 @@ pub(crate) fn unpushed_findings(
                 );
             }
         }
+        findings.extend(replacement_findings(&refs.replacements, &graph));
         findings.extend(tag_findings(tags, pushed, &graph));
     }
     if let Some(head) = head {
@@ -213,6 +227,33 @@ pub(crate) fn unpushed_findings(
         }
     }
     Ok(findings)
+}
+
+/// `git push` doesn't send `refs/replace/*`, so a replacement whose commits no remote has, or
+/// that replaces with a tree or blob reposafe can't trace, exists only here.
+fn replacement_findings(
+    replacements: &[(String, Option<String>)],
+    graph: &Graph,
+) -> Option<Finding> {
+    let unpushed: Vec<String> = replacements
+        .iter()
+        .filter(|(_, commit)| {
+            commit
+                .as_deref()
+                .is_none_or(|c| !graph.reachable(c).is_empty())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let message = match unpushed.len() {
+        0 => return None,
+        1 => "1 replacement ref points at commits or objects no remote has".to_string(),
+        n => format!("{n} replacement refs point at commits or objects no remote has"),
+    };
+    Some(
+        Finding::new(FindingKind::UnpushedCommits, Level::AtRisk, message)
+            .details(unpushed)
+            .evidence("git replace --list --format=long"),
+    )
 }
 
 /// Tags with unpushed commits are At risk. Other tags count as pushed only when the server

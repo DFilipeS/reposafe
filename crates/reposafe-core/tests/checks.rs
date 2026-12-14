@@ -816,3 +816,35 @@ fn file_urls_with_a_host_are_still_folders_on_this_disk() {
     );
     assert_eq!(f.details, vec![url]);
 }
+
+#[test]
+fn replace_refs_cant_hide_unpushed_commits() {
+    let fx = Fixture::new();
+    let repo = fx.repo("replaced");
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let private = git(&repo, &["commit-tree", tree.trim(), "-m", "private"]);
+    git(&repo, &["branch", "local", private.trim()]);
+    git(&repo, &["replace", "--graft", "main", "local"]);
+    let main = git(&repo, &["rev-parse", "main"]);
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let found = findings_of(&report, FindingKind::UnpushedCommits);
+    assert_eq!(found.len(), 2, "{:#?}", report.findings);
+    assert_eq!(
+        found[0].message,
+        "1 commit on branch local that no remote has"
+    );
+    assert_eq!(
+        found[1].message,
+        "1 replacement ref points at commits or objects no remote has"
+    );
+    assert_eq!(
+        found[1].details,
+        vec![format!("refs/replace/{}", main.trim())]
+    );
+    assert_eq!(
+        found[1].evidence.as_deref(),
+        Some("git replace --list --format=long")
+    );
+    assert_eq!(found[1].level, Level::AtRisk);
+}
