@@ -6,3 +6,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[package.metadata.packager]
+product-name = "reposafe"
+identifier = "io.github.dfilipes.reposafe"
+description = "Find Git repositories holding work that exists only on this disk"
+authors = ["Daniel Silva"]
+homepage = "https://github.com/DFilipeS/reposafe"
+license-file = "../../LICENSE-MIT"
+category = "Utility"
+icons = ["icons/icon-32.png", "icons/icon-128.png", "icons/icon-256.png", "icons/icon-512.png", "icons/icon.ico"]
+out-dir = "../../target/packager"
+binaries-dir = "../../target/release"
+binaries = [{ path = "reposafe-gui", main = true }]
+before-packaging-command = "cargo build --release --locked -p reposafe-gui"
