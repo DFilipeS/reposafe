@@ -1026,3 +1026,43 @@ fn git_dir_whose_name_ends_in_a_space_is_found() {
     let report = check(&repo, RepoKind::GitFile);
     assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_mode_changes_deletions_and_symlink_retargets_are_found() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fx = Fixture::new();
+    let repo = fx.repo("hidden-kinds");
+    write(&repo, "exec.txt", "script\n");
+    write(&repo, "gone.txt", "gone\n");
+    write(&repo, "skipped.txt", "skipped\n");
+    // `x` holds the bytes `y`, the same bytes as the link target, so content alone can't tell.
+    write(&repo, "x", "y");
+    write(&repo, "y", "target\n");
+    symlink("y", repo.join("s")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "kinds"]);
+    git(&repo, &["push", "-q"]);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "exec.txt",
+            "gone.txt",
+            "s",
+        ],
+    );
+    git(&repo, &["update-index", "--skip-worktree", "skipped.txt"]);
+
+    fs::set_permissions(repo.join("exec.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(repo.join("gone.txt")).unwrap();
+    fs::remove_file(repo.join("skipped.txt")).unwrap();
+    fs::remove_file(repo.join("s")).unwrap();
+    symlink("x", repo.join("s")).unwrap();
+
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::HiddenChanges);
+    assert_eq!(f.details, vec!["exec.txt", "gone.txt", "s", "skipped.txt"]);
+    assert_eq!(kinds(&report), vec![FindingKind::HiddenChanges]);
+}

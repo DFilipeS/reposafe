@@ -59,6 +59,15 @@ impl RepoConfig {
             .map(|(_, _, v)| v.as_str())
     }
 
+    /// A boolean setting, read as Git reads it, or `default` when unset or unclear.
+    pub fn get_bool(&self, key: &str, default: bool) -> bool {
+        match self.get(key).map(str::to_ascii_lowercase).as_deref() {
+            Some("true" | "yes" | "on" | "1" | "") => true,
+            Some("false" | "no" | "off" | "0") => false,
+            _ => default,
+        }
+    }
+
     pub fn remotes(&self) -> Vec<Remote> {
         // (name, urls, pushurls) in the order Git reads them.
         let mut raw: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();

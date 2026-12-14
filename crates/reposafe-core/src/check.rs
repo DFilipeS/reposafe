@@ -231,36 +231,73 @@ fn hidden_changes(
         return Ok(None);
     }
     let out = git.run(path, ["ls-files", "-v", "-s", "-z"])?;
+    let symlinks = config.get_bool("core.symlinks", true);
+    let filemode = config.get_bool("core.filemode", true);
+    let sparse = config.get_bool("core.sparsecheckout", false);
+    let mut changed: Vec<String> = Vec::new();
+    // Regular files whose content is compared by hashing them, and symlinks by their target.
+    let mut to_hash: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut links: Vec<(&[u8], &[u8], Vec<u8>)> = Vec::new();
     // `<tag> <mode> <object> <stage>\t<path>`, where `S` or a lowercase tag marks a hidden file.
     // Paths stay raw bytes: they may hold newlines or bytes that aren't UTF-8.
-    let flagged: Vec<(&[u8], &[u8])> = out
-        .split(|b| *b == 0)
-        .filter_map(|record| {
-            let tab = record.iter().position(|b| *b == b'\t')?;
-            let (meta, file) = (&record[..tab], &record[tab + 1..]);
-            let mut fields = meta.split(|b| *b == b' ');
-            let tag = fields.next()?;
-            let (_, oid, stage) = (fields.next()?, fields.next()?, fields.next()?);
-            let hidden = tag == b"S" || tag.iter().all(u8::is_ascii_lowercase);
-            // Sparse checkouts leave skip-worktree files off the disk; nothing was edited.
-            let on_disk = path
-                .join(path_from_bytes(file))
-                .symlink_metadata()
-                .is_ok_and(|m| !m.is_dir());
-            (hidden && stage == b"0" && on_disk).then_some((file, oid))
-        })
-        .collect();
-    if flagged.is_empty() {
-        return Ok(None);
+    for record in out.split(|b| *b == 0) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let (meta, file) = (&record[..tab], &record[tab + 1..]);
+        let mut fields = meta.split(|b| *b == b' ');
+        let (Some(tag), Some(mode), Some(oid), Some(stage)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let skip_worktree = tag == b"S";
+        let hidden = skip_worktree || tag.iter().all(u8::is_ascii_lowercase);
+        // Submodules report their own changes.
+        if !hidden || stage != b"0" || mode == b"160000" {
+            continue;
+        }
+        let name = || String::from_utf8_lossy(file).into_owned();
+        let full = path.join(path_from_bytes(file));
+        let meta = match full.symlink_metadata() {
+            Ok(meta) => meta,
+            // A sparse checkout leaves skip-worktree files off the disk; nothing was edited.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !(skip_worktree && sparse) {
+                    changed.push(name());
+                }
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(file = %name(), %err, "couldn't read hidden file");
+                changed.push(format!("{} (couldn't read: {err})", name()));
+                continue;
+            }
+        };
+        if mode == b"120000" && symlinks {
+            match (meta.file_type().is_symlink(), link_target(&full)) {
+                (true, Ok(target)) => links.push((file, oid, target)),
+                (true, Err(err)) => changed.push(format!("{} (couldn't read: {err})", name())),
+                (false, _) => changed.push(name()),
+            }
+            continue;
+        }
+        let is_file = meta.is_file() || (mode == b"120000" && !meta.is_dir());
+        if !is_file || exec_bit_differs(&meta, mode, filemode) {
+            changed.push(name());
+        } else {
+            to_hash.push((file, oid));
+        }
     }
+
     // Paths go on the command line after `--`, in batches that fit Windows' 32 KB limit.
     let mut hashes = Vec::new();
     let mut batch: Vec<std::ffi::OsString> = Vec::new();
     let mut batch_len = 0;
-    for (i, (file, _)) in flagged.iter().enumerate() {
+    for (i, (file, _)) in to_hash.iter().enumerate() {
         batch.push(path_from_bytes(file).into_os_string());
         batch_len += file.len() + 3;
-        if batch_len > 24_000 || i + 1 == flagged.len() {
+        if batch_len > 24_000 || i + 1 == to_hash.len() {
             let args = no_repo_filters
                 .iter()
                 .map(std::ffi::OsString::from)
@@ -275,12 +312,20 @@ fn hidden_changes(
             batch_len = 0;
         }
     }
-    let mut changed: Vec<String> = hashes
-        .iter()
-        .zip(&flagged)
-        .filter(|(hash, (_, oid))| hash.as_slice() != *oid)
-        .map(|(_, (file, _))| String::from_utf8_lossy(file).into_owned())
-        .collect();
+    for (hash, (file, oid)) in hashes.iter().zip(&to_hash) {
+        if hash.as_slice() != *oid {
+            changed.push(String::from_utf8_lossy(file).into_owned());
+        }
+    }
+    if !links.is_empty() {
+        let oids: Vec<&[u8]> = links.iter().map(|(_, oid, _)| *oid).collect();
+        let targets = blob_contents(git, path, &oids)?;
+        for ((file, _, on_disk), in_index) in links.iter().zip(&targets) {
+            if on_disk != in_index {
+                changed.push(String::from_utf8_lossy(file).into_owned());
+            }
+        }
+    }
     if changed.is_empty() {
         return Ok(None);
     }
@@ -297,6 +342,66 @@ fn hidden_changes(
             .details(changed)
             .evidence("git ls-files -v"),
     ))
+}
+
+/// Whether the executable bit on disk differs from the index, where Git tracks it.
+fn exec_bit_differs(meta: &std::fs::Metadata, mode: &[u8], filemode: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let on_disk = meta.permissions().mode() & 0o111 != 0;
+        filemode && meta.is_file() && on_disk != (mode == b"100755")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, mode, filemode);
+        false
+    }
+}
+
+/// A symlink's target as Git stores it: raw bytes, with `/` separators.
+fn link_target(link: &Path) -> std::io::Result<Vec<u8>> {
+    let target = std::fs::read_link(link)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(target.to_string_lossy().replace('\\', "/").into_bytes())
+    }
+}
+
+/// The contents of `oids`, read with one `git cat-file --batch` call.
+fn blob_contents(git: &Git, path: &Path, oids: &[&[u8]]) -> Result<Vec<Vec<u8>>, GitError> {
+    let mut input = Vec::new();
+    for oid in oids {
+        input.extend_from_slice(oid);
+        input.push(b'\n');
+    }
+    let out = git.run_with_input(path, ["cat-file", "--batch"], &input)?;
+    let mut rest = out.as_slice();
+    let mut contents = Vec::new();
+    // Each object is `<oid> <type> <size>\n<content>\n`.
+    while let Some(eol) = rest.iter().position(|b| *b == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..eol]);
+        if header.ends_with(" missing") {
+            contents.push(Vec::new());
+            rest = &rest[eol + 1..];
+            continue;
+        }
+        let size: usize = header
+            .rsplit(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let start = eol + 1;
+        let end = (start + size).min(rest.len());
+        contents.push(rest[start..end].to_vec());
+        rest = rest.get(end + 1..).unwrap_or_default();
+    }
+    Ok(contents)
 }
 
 fn operation_findings(dirs: &GitDirs) -> Option<Finding> {
