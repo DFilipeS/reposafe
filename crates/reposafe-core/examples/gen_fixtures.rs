@@ -1,8 +1,9 @@
 //! Generates a tree of fixture repos for timing scans: `gen_fixtures <dir> <count>`.
-//! Repos go in `<dir>/scan` and share a remote URL that is never contacted. Every tenth repo has
-//! an uncommitted change, every fifth an unpushed branch and every fourth an ignored `.env`, so the
-//! scan exercises findings too. Every repo has ignored `node_modules` and `target` folders, so the
-//! walk's cost inside artifacts is timed.
+//! Repos go in `<dir>/scan` and push `main` to their own branch of one shared bare repo,
+//! `<dir>/origin.git`, so an online scan makes one `ls-remote` for all of them. Every tenth repo
+//! has an uncommitted change, every fifth an unpushed branch and every fourth an ignored `.env`,
+//! so the scan exercises findings too. Every repo has ignored `node_modules` and `target`
+//! folders, so the walk's cost inside artifacts is timed.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -15,7 +16,11 @@ fn main() {
     let count: usize = args.next().map_or(200, |n| n.parse().expect("count"));
     let start = Instant::now();
 
-    let remote = "https://example.invalid/origin.git";
+    let origin = dir.join("origin.git");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    let path = origin.to_str().unwrap().replace('\\', "/");
+    let remote = format!("file:///{}", path.trim_start_matches('/'));
 
     for i in 0..count {
         let repo = dir
@@ -40,7 +45,8 @@ fn main() {
         if i % 4 == 2 {
             write(&repo, ".env", "SECRET=1\n");
         }
-        git(&repo, &["remote", "add", "origin", remote]);
+                git(&repo, &["remote", "add", "origin", &remote]);
+        git(&repo, &["push", "-q", "origin", &format!("main:r{i:03}")]);
         git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         if i % 5 == 1 {
             git(&repo, &["checkout", "-q", "-b", "wip"]);
