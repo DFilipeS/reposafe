@@ -10,7 +10,7 @@ use crate::model::{Finding, FindingKind, Level};
 /// Patterns use `.gitignore` syntax, so `*.pyc` matches at any depth and `vendor/bundle` matches
 /// that exact folder. Collected from the common `github/gitignore` templates (Node, Python, Rust,
 /// Java, Gradle, C and C++, CMake, Go, Ruby, Dart, Swift, Xcode, Terraform, macOS, Windows, Linux,
-/// JetBrains, VS Code and others). Files like `.env`, local config, databases and notes are
+/// JetBrains and others). Files like `.env`, local config, databases and notes are
 /// deliberately absent.
 pub const DEFAULT_REBUILDABLE: &[&str] = &[
     // Installed dependencies
@@ -113,12 +113,9 @@ pub const DEFAULT_REBUILDABLE: &[&str] = &[
     ".Trash-*",
     // Editors and IDEs
     ".idea",
-    ".vscode",
     ".vs",
     ".fleet",
     ".history",
-    ".settings",
-    ".project",
     ".classpath",
     "*.iml",
     "*.suo",

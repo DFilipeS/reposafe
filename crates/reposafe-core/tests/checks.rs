@@ -195,6 +195,21 @@ fn rebuildable_artifacts_are_not_reported() {
 }
 
 #[test]
+fn ignored_editor_project_config_is_reported() {
+    let fx = Fixture::new();
+    let repo = fx.repo("editor-config");
+    ignore(&repo, ".vscode/\n.settings/\n.project\n");
+    write(&repo, ".vscode/launch.json", "{}");
+    write(&repo, ".settings/org.eclipse.jdt.core.prefs", "x");
+    write(&repo, ".project", "x");
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::IgnoredFiles).details,
+        vec![".project", ".settings/", ".vscode/"]
+    );
+}
+
+#[test]
 fn rebuildable_names_only_hide_whole_path_components() {
     let fx = Fixture::new();
     let repo = fx.repo("lookalikes");
