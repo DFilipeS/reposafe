@@ -334,6 +334,7 @@ pub fn refused_url() -> String {
 /// A server that accepts connections and never answers, counting how many it holds at once.
 pub struct Hang {
     pub base: String,
+    open: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
 }
 
@@ -362,11 +363,41 @@ impl Hang {
                 });
             }
         });
-        Self { base, most }
+        Self { base, open, most }
+    }
+
+    /// Connections open now. A client that gave up but left a process connected still counts.
+    pub fn open_now(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// The most connections held open at the same time so far.
     pub fn most_at_once(&self) -> usize {
         self.most.load(Ordering::SeqCst)
+    }
+}
+
+/// How long any one network test may take before it fails instead of hanging the run.
+pub const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Runs `test` and panics if it takes longer than `limit`, so a hang fails fast. A test that
+/// timed out leaves its thread behind; the test process ends with it.
+pub fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    test: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(test());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => match handle.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the test sent its result"),
+        },
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+            panic!("test still running after {limit:?}; it hangs")
+        }
     }
 }

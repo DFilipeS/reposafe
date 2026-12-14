@@ -45,7 +45,7 @@ fn main() {
         if i % 4 == 2 {
             write(&repo, ".env", "SECRET=1\n");
         }
-                git(&repo, &["remote", "add", "origin", &remote]);
+        git(&repo, &["remote", "add", "origin", &remote]);
         git(&repo, &["push", "-q", "origin", &format!("main:r{i:03}")]);
         git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         if i % 5 == 1 {

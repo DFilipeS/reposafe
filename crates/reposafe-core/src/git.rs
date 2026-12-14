@@ -363,43 +363,47 @@ mod tests {
 
     #[test]
     fn timed_call_is_killed_when_the_server_never_answers() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/x.git", listener.local_addr().unwrap());
-        let git = Git::detect().unwrap();
-        let start = std::time::Instant::now();
-        let err = git
-            .run_with_timeout(
-                &std::env::temp_dir(),
-                ["ls-remote", "--", &url],
-                &[],
-                Duration::from_millis(500),
-            )
-            .unwrap_err();
-        assert!(matches!(err, GitError::TimedOut { .. }), "{err}");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
+        crate::fixture::within(crate::fixture::TEST_LIMIT, || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x.git", listener.local_addr().unwrap());
+            let git = Git::detect().unwrap();
+            let start = std::time::Instant::now();
+            let err = git
+                .run_with_timeout(
+                    &std::env::temp_dir(),
+                    ["ls-remote", "--", &url],
+                    &[],
+                    Duration::from_millis(500),
+                )
+                .unwrap_err();
+            assert!(matches!(err, GitError::TimedOut { .. }), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                start.elapsed()
+            );
+        });
     }
 
     #[test]
     fn timed_call_returns_output_and_failures_like_run() {
-        let git = Git::detect().unwrap();
-        let dir = std::env::temp_dir();
-        let out = git
-            .run_with_timeout(&dir, ["version"], &[], Duration::from_secs(10))
-            .unwrap();
-        assert!(String::from_utf8_lossy(&out).starts_with("git version"));
-        let err = git
-            .run_with_timeout(
-                &dir,
-                ["ls-remote", "--", "/nonexistent/reposafe.git"],
-                &[("GIT_TERMINAL_PROMPT", "0")],
-                Duration::from_secs(10),
-            )
-            .unwrap_err();
-        assert!(matches!(err, GitError::Failed { .. }), "{err}");
+        crate::fixture::within(crate::fixture::TEST_LIMIT, || {
+            let git = Git::detect().unwrap();
+            let dir = std::env::temp_dir();
+            let out = git
+                .run_with_timeout(&dir, ["version"], &[], Duration::from_secs(10))
+                .unwrap();
+            assert!(String::from_utf8_lossy(&out).starts_with("git version"));
+            let err = git
+                .run_with_timeout(
+                    &dir,
+                    ["ls-remote", "--", "/nonexistent/reposafe.git"],
+                    &[("GIT_TERMINAL_PROMPT", "0")],
+                    Duration::from_secs(10),
+                )
+                .unwrap_err();
+            assert!(matches!(err, GitError::Failed { .. }), "{err}");
+        });
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use reposafe_core::fixture::{Fixture, Hang, git, refused_url, server, write};
+use reposafe_core::fixture::{Fixture, Hang, TEST_LIMIT, git, refused_url, server, within, write};
 use reposafe_core::{
     Finding, FindingKind, Git, Level, Network, NetworkOptions, RepoKind, RepoLocation, RepoReport,
     ScanEvent, ScanOptions, check_repo, scan,
@@ -66,411 +66,441 @@ fn other_clone(fx: &Fixture, bare: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn pushed_repo_is_safe_online() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    git(&repo, &["tag", "-a", "-m", "release", "v1"]);
-    git(&repo, &["push", "-q", "origin", "v1"]);
-    let report = check(&repo);
-    assert_eq!(report.findings, vec![]);
-    assert_eq!(report.verdict, Level::Safe);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        git(&repo, &["tag", "-a", "-m", "release", "v1"]);
+        git(&repo, &["push", "-q", "origin", "v1"]);
+        let report = check(&repo);
+        assert_eq!(report.findings, vec![]);
+        assert_eq!(report.verdict, Level::Safe);
+    });
 }
 
 #[test]
 fn branch_deleted_on_the_server_counts_as_unpushed_despite_its_stale_remote_ref() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    git(&repo, &["checkout", "-q", "-b", "feature"]);
-    commit(&repo, "f.txt");
-    git(&repo, &["push", "-q", "-u", "origin", "feature"]);
-    git(&repo, &["checkout", "-q", "main"]);
-    git(&fx.remotes.join("app.git"), &["branch", "-D", "feature"]);
-    assert!(git(&repo, &["branch", "-r"]).contains("origin/feature"));
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        git(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit(&repo, "f.txt");
+        git(&repo, &["push", "-q", "-u", "origin", "feature"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&fx.remotes.join("app.git"), &["branch", "-D", "feature"]);
+        assert!(git(&repo, &["branch", "-r"]).contains("origin/feature"));
 
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
-    );
-    let f = finding(&report, FindingKind::UnpushedCommits);
-    assert_eq!(f.message, "1 commit on branch feature that no remote has");
-    assert_eq!(f.details, vec!["feature"]);
-    // Without a fetch, the stale origin/feature would hide the commit from this command.
-    assert_eq!(
-        f.evidence.as_deref(),
-        Some("git fetch --prune && git log --oneline feature --not --remotes")
-    );
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
+        );
+        let f = finding(&report, FindingKind::UnpushedCommits);
+        assert_eq!(f.message, "1 commit on branch feature that no remote has");
+        assert_eq!(f.details, vec!["feature"]);
+        // Without a fetch, the stale origin/feature would hide the commit from this command.
+        assert_eq!(
+            f.evidence.as_deref(),
+            Some("git fetch --prune && git log --oneline feature --not --remotes")
+        );
 
-    let offline = check_with(&repo, offline());
-    assert_eq!(
-        summary(&offline),
-        vec![(FindingKind::Offline, Level::NotVerified)]
-    );
+        let offline = check_with(&repo, offline());
+        assert_eq!(
+            summary(&offline),
+            vec![(FindingKind::Offline, Level::NotVerified)]
+        );
+    });
 }
 
 #[test]
 fn force_pushed_branch_whose_new_tip_is_on_disk_counts_as_unpushed() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    commit(&repo, "mine.txt");
-    git(&repo, &["push", "-q"]);
-    git(&repo, &["branch", "rewritten", "main~1"]);
-    git(
-        &fx.remotes.join("app.git"),
-        &[
-            "update-ref",
-            "refs/heads/main",
-            git(&repo, &["rev-parse", "rewritten"]).trim(),
-        ],
-    );
-    git(&repo, &["branch", "-D", "rewritten"]);
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        commit(&repo, "mine.txt");
+        git(&repo, &["push", "-q"]);
+        git(&repo, &["branch", "rewritten", "main~1"]);
+        git(
+            &fx.remotes.join("app.git"),
+            &[
+                "update-ref",
+                "refs/heads/main",
+                git(&repo, &["rev-parse", "rewritten"]).trim(),
+            ],
+        );
+        git(&repo, &["branch", "-D", "rewritten"]);
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
+        );
+    });
 }
 
 #[test]
 fn server_tip_missing_locally_makes_unpushed_commits_not_verified() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    let colleague = other_clone(&fx, &fx.remotes.join("app.git"), "colleague");
-    commit(&colleague, "theirs.txt");
-    git(&colleague, &["push", "-q"]);
-    commit(&repo, "mine.txt");
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let colleague = other_clone(&fx, &fx.remotes.join("app.git"), "colleague");
+        commit(&colleague, "theirs.txt");
+        git(&colleague, &["push", "-q"]);
+        commit(&repo, "mine.txt");
 
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::ServerCommitsMissing, Level::NotVerified)]
-    );
-    let f = finding(&report, FindingKind::ServerCommitsMissing);
-    assert_eq!(f.details, vec!["main"]);
-    assert!(f.message.contains("run `git fetch`"), "{}", f.message);
-    assert_eq!(f.evidence.as_deref(), Some("git fetch"));
-    assert_eq!(report.verdict, Level::NotVerified);
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::ServerCommitsMissing, Level::NotVerified)]
+        );
+        let f = finding(&report, FindingKind::ServerCommitsMissing);
+        assert_eq!(f.details, vec!["main"]);
+        assert!(f.message.contains("run `git fetch`"), "{}", f.message);
+        assert_eq!(f.evidence.as_deref(), Some("git fetch"));
+        assert_eq!(report.verdict, Level::NotVerified);
+    });
 }
 
 #[test]
 fn server_tip_missing_locally_doesnt_matter_when_every_local_tip_is_on_the_server() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    git(&repo, &["push", "-q", "origin", "main:old"]);
-    let colleague = other_clone(&fx, &fx.remotes.join("app.git"), "colleague");
-    commit(&colleague, "theirs.txt");
-    git(&colleague, &["push", "-q"]);
-    git(&repo, &["checkout", "-q", "-b", "old"]);
-    git(&repo, &["branch", "-D", "main"]);
-    assert_eq!(check(&repo).findings, vec![]);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        git(&repo, &["push", "-q", "origin", "main:old"]);
+        let colleague = other_clone(&fx, &fx.remotes.join("app.git"), "colleague");
+        commit(&colleague, "theirs.txt");
+        git(&colleague, &["push", "-q"]);
+        git(&repo, &["checkout", "-q", "-b", "old"]);
+        git(&repo, &["branch", "-D", "main"]);
+        assert_eq!(check(&repo).findings, vec![]);
+    });
 }
 
 #[test]
 fn annotated_tag_missing_on_the_server_is_unpushed_even_on_a_pushed_commit() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    git(&repo, &["tag", "-a", "-m", "release", "v1"]);
-    git(&repo, &["tag", "light"]);
-    git(&repo, &["push", "-q", "origin", "light"]);
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::UnpushedTags, Level::AtRisk)]
-    );
-    assert_eq!(
-        finding(&report, FindingKind::UnpushedTags).details,
-        vec!["v1 (not on the server)"]
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        git(&repo, &["tag", "-a", "-m", "release", "v1"]);
+        git(&repo, &["tag", "light"]);
+        git(&repo, &["push", "-q", "origin", "light"]);
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedTags, Level::AtRisk)]
+        );
+        assert_eq!(
+            finding(&report, FindingKind::UnpushedTags).details,
+            vec!["v1 (not on the server)"]
+        );
 
-    // The server has a different tag object under the same name.
-    git(&repo, &["push", "-q", "origin", "v1"]);
-    git(&repo, &["tag", "-f", "-a", "-m", "re-tagged", "v1"]);
-    assert_eq!(
-        summary(&check(&repo)),
-        vec![(FindingKind::UnpushedTags, Level::AtRisk)]
-    );
+        // The server has a different tag object under the same name.
+        git(&repo, &["push", "-q", "origin", "v1"]);
+        git(&repo, &["tag", "-f", "-a", "-m", "re-tagged", "v1"]);
+        assert_eq!(
+            summary(&check(&repo)),
+            vec![(FindingKind::UnpushedTags, Level::AtRisk)]
+        );
+    });
 }
 
 #[test]
 fn unreachable_server_is_at_risk() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    let url = refused_url();
-    git(&repo, &["remote", "set-url", "origin", &url]);
-    let report = check(&repo);
-    let f = finding(&report, FindingKind::RemoteUnreachable);
-    assert_eq!(f.level, Level::AtRisk);
-    assert!(
-        f.message.starts_with("Remote origin can't be reached:"),
-        "{}",
-        f.message
-    );
-    assert_eq!(f.details, vec![url.clone()]);
-    assert_eq!(
-        f.evidence.as_deref(),
-        Some(&*format!("git ls-remote {url}"))
-    );
-    assert_eq!(report.verdict, Level::AtRisk);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let url = refused_url();
+        git(&repo, &["remote", "set-url", "origin", &url]);
+        let report = check(&repo);
+        let f = finding(&report, FindingKind::RemoteUnreachable);
+        assert_eq!(f.level, Level::AtRisk);
+        assert!(
+            f.message.starts_with("Remote origin can't be reached:"),
+            "{}",
+            f.message
+        );
+        assert_eq!(f.details, vec![url.clone()]);
+        assert_eq!(
+            f.evidence.as_deref(),
+            Some(&*format!("git ls-remote {url}"))
+        );
+        assert_eq!(report.verdict, Level::AtRisk);
+    });
 }
 
 #[test]
 fn server_refusing_authentication_is_at_risk() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    let url = server().private_url(&fx.remotes.join("app.git"));
-    git(&repo, &["remote", "set-url", "origin", &url]);
-    let report = check(&repo);
-    let f = finding(&report, FindingKind::RemoteUnreachable);
-    assert_eq!(f.level, Level::AtRisk);
-    assert!(
-        f.message
-            .starts_with("Remote origin refused authentication:"),
-        "{}",
-        f.message
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let url = server().private_url(&fx.remotes.join("app.git"));
+        git(&repo, &["remote", "set-url", "origin", &url]);
+        let report = check(&repo);
+        let f = finding(&report, FindingKind::RemoteUnreachable);
+        assert_eq!(f.level, Level::AtRisk);
+        assert!(
+            f.message
+                .starts_with("Remote origin refused authentication:"),
+            "{}",
+            f.message
+        );
+    });
 }
 
 #[test]
 fn deleted_server_repo_is_at_risk_and_nothing_counts_as_pushed() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    fs::remove_dir_all(fx.remotes.join("app.git")).unwrap();
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![
-            (FindingKind::RemoteUnreachable, Level::AtRisk),
-            (FindingKind::UnpushedCommits, Level::AtRisk),
-        ]
-    );
-    assert!(
-        report.findings[0]
-            .message
-            .starts_with("Remote origin has no repository at "),
-        "{}",
-        report.findings[0].message
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        fs::remove_dir_all(fx.remotes.join("app.git")).unwrap();
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![
+                (FindingKind::RemoteUnreachable, Level::AtRisk),
+                (FindingKind::UnpushedCommits, Level::AtRisk),
+            ]
+        );
+        assert!(
+            report.findings[0]
+                .message
+                .starts_with("Remote origin has no repository at "),
+            "{}",
+            report.findings[0].message
+        );
+    });
 }
 
 #[test]
 fn a_second_remote_with_the_commits_makes_them_pushed() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    fx.repo("mirror-src");
-    let mirror = fx.remotes.join("mirror-src.git");
-    git(&repo, &["remote", "add", "mirror", &server().url(&mirror)]);
-    commit(&repo, "mine.txt");
-    git(&repo, &["push", "-q", "mirror", "main:main", "--force"]);
-    git(&repo, &["update-ref", "-d", "refs/remotes/mirror/main"]);
-    assert_eq!(check(&repo).findings, vec![]);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        fx.repo("mirror-src");
+        let mirror = fx.remotes.join("mirror-src.git");
+        git(&repo, &["remote", "add", "mirror", &server().url(&mirror)]);
+        commit(&repo, "mine.txt");
+        git(&repo, &["push", "-q", "mirror", "main:main", "--force"]);
+        git(&repo, &["update-ref", "-d", "refs/remotes/mirror/main"]);
+        assert_eq!(check(&repo).findings, vec![]);
+    });
 }
 
 #[test]
 fn offline_marks_pushed_work_not_verified_and_keeps_local_only_work_at_risk() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    let git_ = Git::detect().unwrap();
-    let before = git_.calls();
-    let report = check_repo(
-        &git_,
-        &Network::new(git_.clone(), offline()),
-        RepoLocation {
-            path: repo.clone(),
-            kind: RepoKind::WorkTree,
-        },
-    );
-    assert_eq!(git_.calls() - before, 3, "no network calls offline");
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::Offline, Level::NotVerified)]
-    );
-    assert_eq!(server().ref_requests(&fx.remotes.join("app.git")), 0);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let git_ = Git::detect().unwrap();
+        let before = git_.calls();
+        let report = check_repo(
+            &git_,
+            &Network::new(git_.clone(), offline()),
+            RepoLocation {
+                path: repo.clone(),
+                kind: RepoKind::WorkTree,
+            },
+        );
+        assert_eq!(git_.calls() - before, 3, "no network calls offline");
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::Offline, Level::NotVerified)]
+        );
+        assert_eq!(server().ref_requests(&fx.remotes.join("app.git")), 0);
 
-    git(&repo, &["checkout", "-q", "-b", "wip"]);
-    commit(&repo, "wip.txt");
-    assert_eq!(
-        summary(&check_with(&repo, offline())),
-        vec![
-            (FindingKind::UnpushedCommits, Level::AtRisk),
-            (FindingKind::Offline, Level::NotVerified),
-        ]
-    );
+        git(&repo, &["checkout", "-q", "-b", "wip"]);
+        commit(&repo, "wip.txt");
+        assert_eq!(
+            summary(&check_with(&repo, offline())),
+            vec![
+                (FindingKind::UnpushedCommits, Level::AtRisk),
+                (FindingKind::Offline, Level::NotVerified),
+            ]
+        );
+    });
 }
 
 #[test]
 fn repo_config_cant_choose_programs_for_network_calls() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    let marker = fx.remotes.join("ran.txt");
-    let marker_sh = marker.to_str().unwrap().replace('\\', "/");
-    let private = server().private_url(&fx.remotes.join("app.git"));
-    git(&repo, &["remote", "set-url", "origin", &private]);
-    git(
-        &repo,
-        &["remote", "add", "viassh", "ssh://reposafe.invalid/x.git"],
-    );
-    let run_marker = format!("!f() {{ echo ran >> '{marker_sh}'; }}; f");
-    git(&repo, &["config", "credential.helper", &run_marker]);
-    git(
-        &repo,
-        &[
-            "config",
-            "core.sshCommand",
-            &format!("echo ssh >> '{marker_sh}'; false"),
-        ],
-    );
-    git(
-        &repo,
-        &[
-            "config",
-            "remote.origin.uploadpack",
-            &format!("echo up >> '{marker_sh}'; false"),
-        ],
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        let marker = fx.remotes.join("ran.txt");
+        let marker_sh = marker.to_str().unwrap().replace('\\', "/");
+        let private = server().private_url(&fx.remotes.join("app.git"));
+        git(&repo, &["remote", "set-url", "origin", &private]);
+        git(
+            &repo,
+            &["remote", "add", "viassh", "ssh://reposafe.invalid/x.git"],
+        );
+        let run_marker = format!("!f() {{ echo ran >> '{marker_sh}'; }}; f");
+        git(&repo, &["config", "credential.helper", &run_marker]);
+        git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("echo ssh >> '{marker_sh}'; false"),
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("echo up >> '{marker_sh}'; false"),
+            ],
+        );
 
-    let report = check(&repo);
-    assert!(
-        !marker.exists(),
-        "repo config ran a program: {}",
-        fs::read_to_string(&marker).unwrap()
-    );
-    assert_eq!(report.verdict, Level::AtRisk);
+        let report = check(&repo);
+        assert!(
+            !marker.exists(),
+            "repo config ran a program: {}",
+            fs::read_to_string(&marker).unwrap()
+        );
+        assert_eq!(report.verdict, Level::AtRisk);
 
-    // Control: the same config does run when Git is called inside the repo.
-    let inside = std::process::Command::new("git")
-        .args(["ls-remote", "origin"])
-        .current_dir(&repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap();
-    assert!(!inside.status.success());
-    assert!(
-        marker.exists(),
-        "control: the credential helper should run inside the repo"
-    );
+        // Control: the same config does run when Git is called inside the repo.
+        let inside = std::process::Command::new("git")
+            .args(["ls-remote", "origin"])
+            .current_dir(&repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(!inside.status.success());
+        assert!(
+            marker.exists(),
+            "control: the credential helper should run inside the repo"
+        );
+    });
 }
 
 #[test]
 fn local_checks_stream_while_a_server_hangs() {
-    let fx = Fixture::new();
-    let hang = Hang::new();
-    let stuck = fx.repo("a/stuck");
-    git(
-        &stuck,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{}stuck.git", hang.base),
-        ],
-    );
-    let lonely: Vec<PathBuf> = (0..3)
-        .map(|i| fx.local_repo(&format!("b/lonely{i}")))
-        .collect();
-    // One walker and one check thread, with the hanging repo's folder walked first.
-    let options = ScanOptions {
-        roots: vec![fx.scan_root.join("a"), fx.scan_root.join("b")],
-        workers: 1,
-        walk: reposafe_core::WalkOptions {
-            threads: 1,
-            ..Default::default()
-        },
-        network: NetworkOptions {
-            timeout: Duration::from_secs(4),
-            ..NetworkOptions::default()
-        },
-        ..ScanOptions::default()
-    };
-    let start = Instant::now();
-    let mut checked = Vec::new();
-    for event in scan(Git::detect().unwrap(), options) {
-        if let ScanEvent::Checked(report) = event {
-            checked.push((report.path, start.elapsed(), report.verdict));
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let hang = Hang::new();
+        let stuck = fx.repo("a/stuck");
+        git(
+            &stuck,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("{}stuck.git", hang.base),
+            ],
+        );
+        let lonely: Vec<PathBuf> = (0..3)
+            .map(|i| fx.local_repo(&format!("b/lonely{i}")))
+            .collect();
+        // One walker and one check thread, with the hanging repo's folder walked first.
+        let options = ScanOptions {
+            roots: vec![fx.scan_root.join("a"), fx.scan_root.join("b")],
+            workers: 1,
+            walk: reposafe_core::WalkOptions {
+                threads: 1,
+                ..Default::default()
+            },
+            network: NetworkOptions {
+                timeout: Duration::from_secs(4),
+                ..NetworkOptions::default()
+            },
+            ..ScanOptions::default()
+        };
+        let start = Instant::now();
+        let mut checked = Vec::new();
+        for event in scan(Git::detect().unwrap(), options) {
+            if let ScanEvent::Checked(report) = event {
+                checked.push((report.path, start.elapsed(), report.verdict));
+            }
         }
-    }
-    assert_eq!(checked.len(), 4, "{checked:?}");
-    for (path, at, verdict) in &checked[..3] {
-        assert!(lonely.contains(path), "{checked:?}");
-        assert!(*at < Duration::from_secs(2), "{checked:?}");
-        assert_eq!(*verdict, Level::AtRisk);
-    }
-    assert_eq!(checked[3].0, stuck);
-    assert!(checked[3].1 >= Duration::from_secs(4), "{checked:?}");
-    assert_eq!(checked[3].2, Level::AtRisk);
+        assert_eq!(checked.len(), 4, "{checked:?}");
+        for (path, at, verdict) in &checked[..3] {
+            assert!(lonely.contains(path), "{checked:?}");
+            assert!(*at < Duration::from_secs(2), "{checked:?}");
+            assert_eq!(*verdict, Level::AtRisk);
+        }
+        assert_eq!(checked[3].0, stuck);
+        assert!(checked[3].1 >= Duration::from_secs(4), "{checked:?}");
+        assert_eq!(checked[3].2, Level::AtRisk);
+    });
 }
 
 #[test]
 fn a_scan_asks_each_url_once_across_repos() {
-    let fx = Fixture::new();
-    let first = fx.repo("first");
-    let bare = fx.remotes.join("first.git");
-    for name in ["second", "third"] {
-        let clone = fx.scan_root.join(name);
-        git(
-            &fx.scan_root,
-            &["clone", "-q", &server().url(&bare), clone.to_str().unwrap()],
-        );
-    }
-    git(&first, &["remote", "add", "again", &server().url(&bare)]);
-    let options = ScanOptions {
-        roots: vec![fx.scan_root.clone()],
-        ..ScanOptions::default()
-    };
-    let verdicts: Vec<Level> = scan(Git::detect().unwrap(), options)
-        .into_iter()
-        .filter_map(|e| match e {
-            ScanEvent::Checked(r) => Some(r.verdict),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(verdicts, vec![Level::Safe; 3]);
-    assert_eq!(server().ref_requests(&bare), 1);
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let first = fx.repo("first");
+        let bare = fx.remotes.join("first.git");
+        for name in ["second", "third"] {
+            let clone = fx.scan_root.join(name);
+            git(
+                &fx.scan_root,
+                &["clone", "-q", &server().url(&bare), clone.to_str().unwrap()],
+            );
+        }
+        git(&first, &["remote", "add", "again", &server().url(&bare)]);
+        let options = ScanOptions {
+            roots: vec![fx.scan_root.clone()],
+            ..ScanOptions::default()
+        };
+        let verdicts: Vec<Level> = scan(Git::detect().unwrap(), options)
+            .into_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Checked(r) => Some(r.verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verdicts, vec![Level::Safe; 3]);
+        assert_eq!(server().ref_requests(&bare), 1);
+    });
 }
 
 #[test]
 fn only_the_push_urls_server_counts_as_pushed() {
-    let fx = Fixture::new();
-    let repo = fx.repo("app");
-    fx.repo("push-target");
-    let fetch_server = fx.remotes.join("app.git");
-    let push_server = fx.remotes.join("push-target.git");
-    commit(&repo, "mine.txt");
-    git(&repo, &["push", "-q", "origin", "main"]);
-    // Pushes now go to a server that doesn't have the commit; the fetch server does.
-    git(
-        &repo,
-        &[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            &server().url(&push_server),
-        ],
-    );
-    let report = check(&repo);
-    assert_eq!(
-        summary(&report),
-        vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
-    );
-    assert_eq!(
-        server().ref_requests(&fetch_server),
-        1,
-        "fetch URL is checked too"
-    );
+    within(TEST_LIMIT, || {
+        let fx = Fixture::new();
+        let repo = fx.repo("app");
+        fx.repo("push-target");
+        let fetch_server = fx.remotes.join("app.git");
+        let push_server = fx.remotes.join("push-target.git");
+        commit(&repo, "mine.txt");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        // Pushes now go to a server that doesn't have the commit; the fetch server does.
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                &server().url(&push_server),
+            ],
+        );
+        let report = check(&repo);
+        assert_eq!(
+            summary(&report),
+            vec![(FindingKind::UnpushedCommits, Level::AtRisk)]
+        );
+        assert_eq!(
+            server().ref_requests(&fetch_server),
+            1,
+            "fetch URL is checked too"
+        );
 
-    // Reversed: the push server has the commit, so the fetch server lacking it doesn't matter.
-    git(
-        &repo,
-        &[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            &server().url(&fetch_server),
-        ],
-    );
-    git(
-        &repo,
-        &["remote", "set-url", "origin", &server().url(&push_server)],
-    );
-    assert_eq!(check(&repo).findings, vec![]);
+        // Reversed: the push server has the commit, so the fetch server lacking it doesn't matter.
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                &server().url(&fetch_server),
+            ],
+        );
+        git(
+            &repo,
+            &["remote", "set-url", "origin", &server().url(&push_server)],
+        );
+        assert_eq!(check(&repo).findings, vec![]);
+    });
 }
