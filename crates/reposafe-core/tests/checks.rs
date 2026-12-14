@@ -1098,3 +1098,24 @@ fn a_file_where_a_hidden_gitlink_was_is_a_change() {
         vec!["sub"]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_loss_of_the_owner_execute_bit_is_a_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let repo = fx.repo("owner-exec");
+    write(&repo, "x", "script\n");
+    fs::set_permissions(repo.join("x"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo, &["add", "x"]);
+    git(&repo, &["commit", "-q", "-m", "x"]);
+    git(&repo, &["push", "-q"]);
+    git(&repo, &["update-index", "--assume-unchanged", "x"]);
+    fs::set_permissions(repo.join("x"), fs::Permissions::from_mode(0o655)).unwrap();
+
+    let report = check(&repo, RepoKind::WorkTree);
+    assert_eq!(
+        finding(&report, FindingKind::HiddenChanges).details,
+        vec!["x"]
+    );
+}

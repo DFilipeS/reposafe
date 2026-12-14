@@ -379,7 +379,8 @@ fn exec_bit_differs(meta: &std::fs::Metadata, mode: &[u8], filemode: bool) -> bo
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let on_disk = meta.permissions().mode() & 0o111 != 0;
+        // Git looks only at the owner's execute bit.
+        let on_disk = meta.permissions().mode() & 0o100 != 0;
         filemode && meta.is_file() && on_disk != (mode == b"100755")
     }
     #[cfg(not(unix))]
