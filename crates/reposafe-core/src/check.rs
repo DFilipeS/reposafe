@@ -4,6 +4,7 @@ use crate::config::RepoConfig;
 use crate::git::{Git, GitError};
 use crate::gitdir::GitDirs;
 use crate::index;
+use crate::local_remote;
 use crate::model::{Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport};
 use crate::refs::{RefCheck, Refs, unpushed_findings};
 
@@ -60,7 +61,9 @@ fn run_checks(
         findings.extend(operation_findings(dirs));
     }
 
-    if !config.remotes().is_empty() {
+    let remotes = config.remotes();
+    findings.extend(local_remote::findings(path, &remotes));
+    if !remotes.is_empty() {
         let refs = Refs::read(git, path)?;
         let check = RefCheck {
             detached_head: detached_head.as_deref(),

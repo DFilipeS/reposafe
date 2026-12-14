@@ -7,6 +7,7 @@ pub mod fixture;
 pub mod git;
 mod gitdir;
 mod index;
+mod local_remote;
 pub mod model;
 mod refs;
 pub mod scan;

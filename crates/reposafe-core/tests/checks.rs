@@ -614,3 +614,80 @@ fn sparse_checkout_files_missing_from_disk_are_not_hidden_changes() {
     assert!(!repo.join("away/b.txt").exists());
     assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
 }
+
+#[test]
+fn remotes_on_the_same_disk_are_at_risk() {
+    let fx = Fixture::new();
+    let backup = fx.remotes.join("backup.git");
+    git(
+        &fx.remotes,
+        &["init", "-q", "--bare", backup.to_str().unwrap()],
+    );
+    let backup_url = format!(
+        "file:///{}",
+        backup
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let cases = [
+        ("plain", backup.to_str().unwrap().to_string()),
+        ("file-url", backup_url),
+        ("relative", "../../remotes/backup.git".to_string()),
+    ];
+    for (name, url) in cases {
+        let repo = fx.local_repo(name);
+        git(&repo, &["remote", "add", "backup", &url]);
+        git(&repo, &["push", "-q", "backup", "main"]);
+        let report = check(&repo, RepoKind::WorkTree);
+        let f = finding(&report, FindingKind::LocalRemote);
+        assert_eq!(f.level, Level::AtRisk, "{name}");
+        assert_eq!(
+            f.message, "Remote backup is a folder on the same disk as this repo",
+            "{name}"
+        );
+        assert_eq!(f.details, vec![url.clone()]);
+        assert_eq!(f.evidence.as_deref(), Some("git remote -v"));
+        assert_eq!(kinds(&report), vec![FindingKind::LocalRemote], "{name}");
+    }
+}
+
+#[test]
+fn remote_pointing_at_a_missing_folder_is_at_risk() {
+    let fx = Fixture::new();
+    let repo = fx.repo("moved");
+    let gone = fx.remotes.join("gone.git");
+    git(&repo, &["remote", "add", "old", gone.to_str().unwrap()]);
+    let report = check(&repo, RepoKind::WorkTree);
+    let f = finding(&report, FindingKind::LocalRemote);
+    assert_eq!(f.level, Level::AtRisk);
+    assert_eq!(
+        f.message,
+        "Remote old points to a folder that doesn't exist"
+    );
+    assert_eq!(kinds(&report), vec![FindingKind::LocalRemote]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_on_another_filesystem_is_not_flagged() {
+    use std::os::unix::fs::MetadataExt;
+    let fx = Fixture::new();
+    let other = std::path::Path::new("/dev/shm");
+    let same_dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    if !other.is_dir() || same_dev(other) == same_dev(&fx.scan_root) {
+        eprintln!("skipped: no second filesystem at /dev/shm");
+        return;
+    }
+    let dir = tempfile::tempdir_in(other).unwrap();
+    let remote = dir.path().join("elsewhere.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    let repo = fx.local_repo("elsewhere");
+    git(&repo, &["remote", "add", "usb", remote.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "usb", "main"]);
+    assert_eq!(check(&repo, RepoKind::WorkTree).findings, vec![]);
+}
