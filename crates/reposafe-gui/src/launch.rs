@@ -90,7 +90,9 @@ fn exists(path: &Path) -> bool {
 }
 
 fn check_folder(folder: &Path) -> Result<(), String> {
-    if folder.is_dir() {
+    if !folder.is_absolute() {
+        Err(format!("{} isn't an absolute path", folder.display()))
+    } else if folder.is_dir() {
         Ok(())
     } else {
         Err(format!("{} is no longer a folder", folder.display()))
@@ -355,6 +357,17 @@ mod tests {
         fs::create_dir(&app).unwrap();
         let launch = open_folder(&app, &Env::current()).unwrap();
         assert_eq!(launch.args, [OsString::from("-R"), app.into_os_string()]);
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        let env = Env::current();
+        for path in [".", "src", "-x"] {
+            let path = Path::new(path);
+            let err = open_folder(path, &env).unwrap_err();
+            assert!(err.contains("absolute"), "{err}");
+            assert!(terminals(path, &env).unwrap_err().contains("absolute"));
+        }
     }
 
     #[test]
