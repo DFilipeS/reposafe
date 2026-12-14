@@ -11,6 +11,7 @@ mod ignored;
 mod index;
 mod local_remote;
 pub mod model;
+pub mod network;
 mod refs;
 pub mod scan;
 pub mod settings;
@@ -23,6 +24,7 @@ pub use ignored::{DEFAULT_REBUILDABLE, IgnoredFilesOptions};
 pub use model::{
     Finding, FindingKind, Level, RepoKind, RepoLocation, RepoReport, ScanEvent, WalkError,
 };
+pub use network::{Network, NetworkOptions, RemoteState, RemoteStatus, ServerRef};
 pub use scan::{ScanOptions, scan};
 pub use settings::{Settings, SettingsError};
 pub use walk::WalkOptions;

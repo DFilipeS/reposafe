@@ -42,7 +42,7 @@ pub(crate) fn findings(repo: &Path, remotes: &[Remote]) -> Vec<Finding> {
 }
 
 /// The folder a remote URL names, or `None` for a network URL.
-fn local_path(url: &str, repo: &Path) -> Option<PathBuf> {
+pub(crate) fn local_path(url: &str, repo: &Path) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file://") {
         let path = percent_decode(rest);
         let path = if path.starts_with('/') {
