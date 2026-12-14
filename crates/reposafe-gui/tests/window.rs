@@ -1,12 +1,12 @@
 //! Drives the real window over a scan of fixture repos.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
-use reposafe_core::fixture::{Fixture, write};
+use reposafe_core::fixture::{Fixture, Hang, git, write};
 use reposafe_core::{FindingKind, Level, Settings};
 use reposafe_gui::app::{ReposafeApp, Startup};
 use reposafe_gui::repos::ScanState;
@@ -61,6 +61,15 @@ fn empty_config(fx: &Fixture) -> PathBuf {
     let config = fx.remotes.join("config.toml");
     std::fs::write(&config, "").unwrap();
     config
+}
+
+/// Waits in real time, for work running on the scan's own threads.
+fn until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[gpui_kit::test]
@@ -243,5 +252,40 @@ async fn the_selected_repo_stays_selected_when_the_table_is_sorted(cx: &mut Test
         row,
         Some(1),
         "the table highlights the same repo after sorting"
+    );
+}
+
+#[gpui_kit::test]
+async fn cancel_ends_the_scans_server_calls(cx: &mut TestAppContext) {
+    let hang = Hang::new();
+    let fx = Fixture::new();
+    let repo = fx.repo("app");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}app.git", hang.base),
+        ],
+    );
+    let config = fx.remotes.join("config.toml");
+    std::fs::write(&config, "[network]\ntimeout_secs = 120\n").unwrap();
+    let (window, _app) = open(
+        cx,
+        Startup {
+            config: Some(config),
+            roots: vec![fx.scan_root.clone()],
+            ..Startup::default()
+        },
+    );
+    until(Duration::from_secs(60), "ls-remote never started", || {
+        hang.open_now() > 0
+    });
+    step(cx, window, |window, cx| window.click("cancel-scan", cx));
+    until(
+        Duration::from_secs(10),
+        "ls-remote kept running after Cancel",
+        || hang.open_now() == 0,
     );
 }

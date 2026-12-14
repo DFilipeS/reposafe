@@ -20,8 +20,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use reposafe_core::{
-    CheckOptions, Finding, FindingKind, Git, Level, Network, RepoLocation, RepoReport, ScanEvent,
-    ScanOptions, Settings, WalkError, check_repo_with, settings,
+    Cancel, CheckOptions, Finding, FindingKind, Git, Level, Network, RepoLocation, RepoReport,
+    ScanEvent, ScanOptions, Settings, WalkError, check_repo_with, settings,
 };
 
 use crate::launch;
@@ -252,6 +252,8 @@ pub struct ReposafeApp {
     added_roots: Vec<PathBuf>,
     offline: bool,
     scan_task: Option<Task<()>>,
+    /// Stops the running scan's walk, queued server calls and running git.
+    scan_cancel: Option<Cancel>,
     rescans: HashMap<PathBuf, Task<()>>,
     selected: Option<PathBuf>,
     synced: u64,
@@ -324,6 +326,7 @@ impl ReposafeApp {
             added_roots: Vec::new(),
             offline: startup.offline,
             scan_task: None,
+            scan_cancel: None,
             rescans: HashMap::new(),
             selected: None,
             synced: 0,
@@ -419,7 +422,7 @@ impl ReposafeApp {
 
     /// Starts a new scan, cancelling one that is running.
     pub fn start_scan(&mut self, cx: &mut Context<Self>) {
-        self.scan_task = None;
+        self.stop_scan();
         self.rescans.clear();
         let git = match &self.git {
             Ok(git) => git.clone(),
@@ -469,7 +472,9 @@ impl ReposafeApp {
         if roots.is_empty() {
             return;
         }
-        let events = reposafe_core::scan(git, options);
+        let cancel = Cancel::new();
+        self.scan_cancel = Some(cancel.clone());
+        let events = reposafe_core::scan(git.with_cancel(cancel), options);
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let rx = events.clone();
@@ -486,6 +491,7 @@ impl ReposafeApp {
                     if done {
                         tracing::info!("scan finished");
                         this.scan_task = None;
+                        this.scan_cancel = None;
                     }
                 });
                 if done || alive.is_err() {
@@ -497,10 +503,16 @@ impl ReposafeApp {
 
     /// Stops the running scan; what it found so far stays, marked incomplete.
     pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
-        if self.scan_task.take().is_some() {
-            tracing::info!("scan cancelled");
-        }
+        self.stop_scan();
         self.update_list(cx, RepoList::cancel_scan);
+    }
+
+    fn stop_scan(&mut self) {
+        if let Some(cancel) = self.scan_cancel.take() {
+            tracing::info!("scan cancelled");
+            cancel.cancel();
+        }
+        self.scan_task = None;
     }
 
     /// Checks one repo again in the background and replaces its row.
