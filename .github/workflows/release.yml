@@ -22,7 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: version
         name: Read the workspace version
         run: |
@@ -64,7 +64,7 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
@@ -102,7 +102,7 @@ jobs:
           out=$("check/$name/reposafe${{ matrix.exe }}" --version)
           echo "$out"
           [ "$out" = "reposafe $VERSION" ]
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: dist/*
@@ -138,7 +138,7 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       # The libraries GPUI links against, from the install script in the Zed repository
@@ -180,7 +180,34 @@ jobs:
           mkdir dist
           cp "${built[0]}" "dist/reposafe-gui-$VERSION-${{ matrix.target }}.${{ matrix.asset }}"
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      # The stub app exits at once and the real one opens a window, so the installers are opened,
+      # not run: the app bundle, installed folder or AppImage contents must hold the binary.
+      - name: Open the installer
+        run: |
+          installer=$(ls dist/reposafe-gui-*)
+          case "$RUNNER_OS" in
+            macOS)
+              hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$installer"
+              find "$RUNNER_TEMP/dmg" -maxdepth 4 | sort
+              app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
+              plutil -p "$app/Contents/Info.plist"
+              file "$app"/Contents/MacOS/*
+              hdiutil detach "$RUNNER_TEMP/dmg"
+              ;;
+            Windows)
+              target="$RUNNER_TEMP\\reposafe-gui-installed"
+              powershell -NoProfile -Command "Start-Process -Wait -FilePath '$(cygpath -w "$PWD/$installer")' -ArgumentList '/S','/D=$target'"
+              find "$(cygpath -u "$target")" -maxdepth 2 | sort
+              test -f "$(cygpath -u "$target")/reposafe-gui.exe"
+              ;;
+            Linux)
+              chmod +x "$installer"
+              (cd "$RUNNER_TEMP" && "$OLDPWD/$installer" --appimage-extract > /dev/null)
+              ls -l "$RUNNER_TEMP/squashfs-root" "$RUNNER_TEMP/squashfs-root/usr/bin"
+              file "$RUNNER_TEMP/squashfs-root/usr/bin/reposafe-gui"
+              ;;
+          esac
+      - uses: actions/upload-artifact@v7
         with:
           name: gui-${{ matrix.target }}
           path: dist/*
@@ -193,7 +220,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -205,7 +232,7 @@ jobs:
           mv ../SHA256SUMS .
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
