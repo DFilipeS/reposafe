@@ -400,6 +400,7 @@ dependencies = [
  "crossbeam-channel",
  "dunce",
  "ignore",
+ "libc",
  "reposafe-core",
  "serde",
  "serde_json",

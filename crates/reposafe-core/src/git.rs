@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const MIN_VERSION: GitVersion = GitVersion(2, 30, 0);
 
@@ -81,6 +82,8 @@ pub enum GitError {
         status: String,
         stderr: String,
     },
+    #[error("`git {args}` timed out after {}s", after.as_secs_f64())]
+    TimedOut { args: String, after: Duration },
     #[error("couldn't read the Git version from {0:?}")]
     UnknownVersion(String),
     #[error("Git {0} is too old; reposafe needs Git {MIN_VERSION} or newer")]
@@ -111,7 +114,7 @@ impl Git {
             version: GitVersion(0, 0, 0),
             calls: Arc::default(),
         };
-        let out = git.exec(None, ["version"], None)?;
+        let out = git.exec(None, ["version"], Call::default())?;
         let text = String::from_utf8_lossy(&out).trim().to_string();
         let version = GitVersion::parse(&text).ok_or(GitError::UnknownVersion(text))?;
         if version < MIN_VERSION {
@@ -142,7 +145,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.exec(Some(repo), args, None)
+        self.exec(Some(repo), args, Call::default())
     }
 
     /// Like [`Git::run`], with `input` written to the command's stdin.
@@ -156,15 +159,42 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.exec(Some(repo), args, Some(input))
+        self.exec(
+            Some(repo),
+            args,
+            Call {
+                input: Some(input),
+                ..Call::default()
+            },
+        )
     }
 
-    fn exec<I, S>(
+    /// Like [`Git::run`] with extra environment variables, killing the call after `timeout`.
+    ///
+    /// On Unix the call gets its own process group, so helpers such as `ssh` die with it.
+    pub(crate) fn run_with_timeout<I, S>(
         &self,
-        repo: Option<&Path>,
+        dir: &Path,
         args: I,
-        input: Option<&[u8]>,
+        env: &[(&str, &str)],
+        timeout: Duration,
     ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.exec(
+            Some(dir),
+            args,
+            Call {
+                env,
+                timeout: Some(timeout),
+                ..Call::default()
+            },
+        )
+    }
+
+    fn exec<I, S>(&self, repo: Option<&Path>, args: I, call: Call) -> Result<Vec<u8>, GitError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -181,7 +211,8 @@ impl Git {
             .env("GIT_GRAFT_FILE", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
-            .stdin(if input.is_some() {
+            .envs(call.env.iter().copied())
+            .stdin(if call.input.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -206,9 +237,18 @@ impl Git {
             .join(" ");
         self.calls.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(repo = ?repo, args = %shown, "git");
-        let output = spawn_and_wait(&mut cmd, input).inspect_err(|err| {
+        let output = match call.timeout {
+            Some(timeout) => spawn_with_timeout(&mut cmd, timeout),
+            None => spawn_and_wait(&mut cmd, call.input).map(Some),
+        }
+        .inspect_err(|err| {
             tracing::error!(repo = ?repo, args = %shown, %err, "couldn't run git");
         })?;
+        let Some(output) = output else {
+            let after = call.timeout.unwrap_or_default();
+            tracing::warn!(repo = ?repo, args = %shown, ?after, "git call timed out");
+            return Err(GitError::TimedOut { args: shown, after });
+        };
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -220,6 +260,63 @@ impl Git {
             stderr,
         })
     }
+}
+
+#[derive(Default)]
+struct Call<'a> {
+    input: Option<&'a [u8]>,
+    env: &'a [(&'a str, &'a str)],
+    timeout: Option<Duration>,
+}
+
+/// Runs `cmd` and returns its output, or `None` after killing it when `timeout` passes first.
+///
+/// Waits for stdout and stderr to close rather than for the process, because only reader
+/// threads can wait with a deadline. On a timeout the readers are left behind: on Windows a
+/// helper the call started can keep its pipes open after `git` itself is killed.
+fn spawn_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.spawn()?;
+    let (tx, rx) = crossbeam_channel::bounded(2);
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>, is_stdout: bool| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = pipe.map_or(Ok(0), |mut p| p.read_to_end(&mut buf));
+            let _ = tx.send((is_stdout, result.map(|_| buf)));
+        });
+    };
+    read(child.stdout.take().map(|p| Box::new(p) as _), true);
+    read(child.stderr.take().map(|p| Box::new(p) as _), false);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        match rx.recv_deadline(deadline) {
+            Ok((true, out)) => stdout = out?,
+            Ok((false, out)) => stderr = out?,
+            Err(_) => {
+                kill_tree(&mut child);
+                return Ok(None);
+            }
+        }
+    }
+    let status = child.wait()?;
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: plain syscall; the group is the one `process_group(0)` created for this child.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Writes stdin on its own thread so a large output can't deadlock against a large input.
@@ -262,6 +359,47 @@ mod tests {
             Some(GitVersion(2, 30, 0))
         );
         assert_eq!(GitVersion::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn timed_call_is_killed_when_the_server_never_answers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.git", listener.local_addr().unwrap());
+        let git = Git::detect().unwrap();
+        let start = std::time::Instant::now();
+        let err = git
+            .run_with_timeout(
+                &std::env::temp_dir(),
+                ["ls-remote", "--", &url],
+                &[],
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GitError::TimedOut { .. }), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn timed_call_returns_output_and_failures_like_run() {
+        let git = Git::detect().unwrap();
+        let dir = std::env::temp_dir();
+        let out = git
+            .run_with_timeout(&dir, ["version"], &[], Duration::from_secs(10))
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("git version"));
+        let err = git
+            .run_with_timeout(
+                &dir,
+                ["ls-remote", "--", "/nonexistent/reposafe.git"],
+                &[("GIT_TERMINAL_PROMPT", "0")],
+                Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GitError::Failed { .. }), "{err}");
     }
 
     #[test]
