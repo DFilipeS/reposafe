@@ -136,7 +136,7 @@ impl ScanTally {
             ScanEvent::Checked(report) => {
                 self.checked.insert(report.path.clone());
             }
-            ScanEvent::WalkError(_) => {}
+            ScanEvent::WalkError(_) | ScanEvent::Skipped(_) => {}
         }
     }
 
@@ -243,6 +243,9 @@ fn walk_into(queue: &Queue, roots: &[PathBuf], options: &WalkOptions) {
         || queue.stopped(),
         |location| {
             queue.push(location);
+        },
+        |path| {
+            queue.emit(ScanEvent::Skipped(path));
         },
         |error| {
             queue.emit(ScanEvent::WalkError(error));

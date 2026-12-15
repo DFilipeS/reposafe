@@ -162,6 +162,54 @@ fn a_root_named_like_a_skipped_folder_is_still_scanned() {
 }
 
 #[test]
+fn skip_entries_ignore_the_folder_and_everything_in_it() {
+    let fx = Fixture::new();
+    let plain = fx.repo("plain");
+    fx.repo("Dropbox/notes");
+    fx.repo("work/Dropbox");
+    fx.repo("node_modules/dep");
+    let bare = fx.scan_root.join("Dropbox/mirror.git");
+    git(
+        &fx.scan_root,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    let options = WalkOptions {
+        skip_names: ["Dropbox", "node_modules"].map(Into::into).to_vec(),
+        ..WalkOptions::default()
+    };
+    let repos = Mutex::new(Vec::new());
+    let skipped = Mutex::new(Vec::new());
+    reposafe_core::walk::walk_until(
+        std::slice::from_ref(&fx.scan_root),
+        &options,
+        || false,
+        |loc| repos.lock().unwrap().push(loc.path),
+        |path| skipped.lock().unwrap().push(path),
+        |err| panic!("walk error: {err:?}"),
+    );
+    assert_eq!(repos.into_inner().unwrap(), [plain]);
+    let mut skipped = skipped.into_inner().unwrap();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        ["Dropbox", "node_modules", "work/Dropbox"].map(|p| fx.scan_root.join(p))
+    );
+
+    // A root is scanned even when its own name is on the list.
+    let root = fx.scan_root.join("Dropbox");
+    let repos = Mutex::new(Vec::new());
+    walk(
+        std::slice::from_ref(&root),
+        &options,
+        |loc| repos.lock().unwrap().push(loc.path),
+        |err| panic!("walk error: {err:?}"),
+    );
+    let mut repos = repos.into_inner().unwrap();
+    repos.sort();
+    assert_eq!(repos, [bare, root.join("notes")]);
+}
+
+#[test]
 fn overlapping_roots_report_each_repo_once() {
     let fx = Fixture::new();
     let repo = fx.repo("app");
@@ -217,6 +265,7 @@ fn a_walk_told_to_stop_quits() {
         &WalkOptions::default(),
         || visited.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3,
         |loc| found.lock().unwrap().push(loc.path),
+        |_| {},
         |err| panic!("walk error: {err:?}"),
     );
     assert!(found.into_inner().unwrap().is_empty());

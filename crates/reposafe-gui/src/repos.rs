@@ -73,6 +73,8 @@ pub struct RepoList {
     reports: Vec<RepoReport>,
     by_path: HashMap<PathBuf, usize>,
     walk_errors: Vec<WalkError>,
+    /// Folders `[walk] skip` kept the scan out of.
+    skipped: Vec<PathBuf>,
     tally: ScanTally,
     found: usize,
     state: ScanState,
@@ -94,6 +96,7 @@ impl RepoList {
             reports: Vec::new(),
             by_path: HashMap::new(),
             walk_errors: Vec::new(),
+            skipped: Vec::new(),
             tally: ScanTally::default(),
             found: 0,
             state: ScanState::Idle,
@@ -117,6 +120,7 @@ impl RepoList {
         self.reports.clear();
         self.by_path.clear();
         self.walk_errors.clear();
+        self.skipped.clear();
         self.tally = ScanTally::default();
         self.found = 0;
         self.state = ScanState::Running;
@@ -138,6 +142,12 @@ impl RepoList {
             ScanEvent::WalkError(error) => {
                 tracing::warn!(message = %error.message, "couldn't read a folder");
                 self.walk_errors.push(error);
+            }
+            ScanEvent::Skipped(path) => {
+                if !self.skipped.contains(&path) {
+                    self.skipped.push(path);
+                    self.skipped.sort();
+                }
             }
         }
     }
@@ -220,6 +230,10 @@ impl RepoList {
 
     pub fn walk_errors(&self) -> &[WalkError] {
         &self.walk_errors
+    }
+
+    pub fn skipped(&self) -> &[PathBuf] {
+        &self.skipped
     }
 
     /// How many rows the table shows, and of how many repos; never suggests a partial scan
@@ -585,6 +599,16 @@ mod tests {
         unreadable.finish_scan();
         assert_eq!(unreadable.overall(), Overall::NotVerified);
         assert_eq!(unreadable.walk_errors().len(), 1);
+
+        let mut skipped = scanned(vec![safe()]);
+        skipped.start_scan();
+        skipped.apply(ScanEvent::Checked(safe()));
+        skipped.apply(ScanEvent::Skipped(PathBuf::from("/Dropbox")));
+        skipped.finish_scan();
+        assert_eq!(skipped.overall(), Overall::Safe);
+        assert_eq!(skipped.skipped(), [PathBuf::from("/Dropbox")]);
+        skipped.start_scan();
+        assert!(skipped.skipped().is_empty());
 
         let mut incomplete = scanned(vec![safe()]);
         incomplete.start_scan();

@@ -487,22 +487,51 @@ fn a_broken_or_unknown_setting_exits_3_with_file_line_and_key() {
 }
 
 #[test]
-fn walk_skip_never_hides_a_repo() {
+fn walk_skip_ignores_the_folder_and_the_report_lists_it() {
     let fx = Fixture::new();
     let dropbox = fx.repo("Dropbox/x");
     let cached = fx.repo("node_modules/y");
     let plain = fx.repo("plain");
     let root = fx.scan_root.to_str().unwrap();
-    let paths = |text: &str| {
+    let scan_with = |text: &str| {
         let file = config(&fx, text);
         let (report, code, stderr) = scan(&["--config", file.to_str().unwrap(), root]);
         assert_eq!(code, 0, "{stderr}");
-        repo_paths(&report)
+        report
     };
-    let all = [&dropbox, &cached, &plain].map(|p| p.to_str().unwrap().to_string());
-    assert_eq!(paths(""), all);
-    assert_eq!(paths("[walk]\nskip = ['Dropbox']"), all);
-    assert_eq!(paths("[walk]\nreplace = true\nskip = ['Dropbox']"), all);
+    let paths = |ps: &[&PathBuf]| -> Vec<String> {
+        ps.iter().map(|p| p.to_str().unwrap().to_string()).collect()
+    };
+
+    let report = scan_with("");
+    assert_eq!(repo_paths(&report), paths(&[&dropbox, &cached, &plain]));
+    assert_eq!(report["skippedFolders"], serde_json::json!([]));
+
+    let report = scan_with("[walk]\nskip = ['Dropbox', 'node_modules']");
+    assert_eq!(repo_paths(&report), paths(&[&plain]));
+    let skipped = [
+        fx.scan_root.join("Dropbox"),
+        fx.scan_root.join("node_modules"),
+    ];
+    assert_eq!(
+        report["skippedFolders"],
+        serde_json::json!(paths(&[&skipped[0], &skipped[1]]))
+    );
+    assert_eq!(report["summary"]["skippedFolders"], 2);
+
+    let file = config(&fx, "[walk]\nskip = ['Dropbox']");
+    let out = run(&["--config", file.to_str().unwrap(), root]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("skipped by config {}\n", skipped[0].display()))
+            && text
+                .lines()
+                .last()
+                .unwrap()
+                .ends_with("; 1 folder skipped by config"),
+        "{text}"
+    );
 }
 
 fn acknowledging(fx: &Fixture, repo: &Path, findings: &str) -> String {

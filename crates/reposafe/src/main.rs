@@ -107,6 +107,8 @@ fn init_logging(verbose: u8) {
 struct Outcome {
     reports: Vec<RepoReport>,
     walk_errors: Vec<WalkError>,
+    /// Folders `[walk] skip` kept the walk out of, sorted.
+    skipped: Vec<PathBuf>,
     warnings: Vec<String>,
     elapsed: Duration,
     /// Repos the scan found but never checked, which only a bug in the scan can cause.
@@ -216,6 +218,7 @@ fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
     let mut progress = Progress::new();
     let mut reports = Vec::new();
     let mut walk_errors = Vec::new();
+    let mut skipped = Vec::new();
     let mut tally = ScanTally::default();
     for event in events {
         tally.record(&event);
@@ -226,15 +229,19 @@ fn collect(events: crossbeam_channel::Receiver<ScanEvent>) -> Outcome {
                 reports.push(report);
             }
             ScanEvent::WalkError(error) => walk_errors.push(error),
+            ScanEvent::Skipped(path) => skipped.push(path),
         }
         progress.draw(false);
     }
     progress.clear();
     reports.sort_by(|a, b| a.path.cmp(&b.path));
     walk_errors.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.sort();
+    skipped.dedup();
     Outcome {
         reports,
         walk_errors,
+        skipped,
         warnings: Vec::new(),
         elapsed: start.elapsed(),
         unchecked: tally.unchecked(),
@@ -367,6 +374,9 @@ fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
         let s = style(Level::NotVerified);
         writeln!(out, "{s}couldn't read{s:#} {}", error.message)?;
     }
+    for path in &outcome.skipped {
+        writeln!(out, "{dim}skipped by config{dim:#} {}", path.display())?;
+    }
 
     let count = |level| {
         outcome
@@ -396,6 +406,14 @@ fn print_text(all: bool, outcome: &Outcome) -> std::io::Result<()> {
             out,
             "; {e} {} couldn't be read",
             if e == 1 { "folder" } else { "folders" }
+        )?;
+    }
+    if !outcome.skipped.is_empty() {
+        let n = outcome.skipped.len();
+        write!(
+            out,
+            "; {n} {} skipped by config",
+            if n == 1 { "folder" } else { "folders" }
         )?;
     }
     writeln!(out)
@@ -431,10 +449,12 @@ fn print_json(
             "acknowledged": count(Level::Acknowledged),
             "safe": count(Level::Safe),
             "walkErrors": outcome.walk_errors.len(),
+            "skippedFolders": outcome.skipped.len(),
         },
         "exitCode": code,
         "repos": outcome.reports,
         "walkErrors": outcome.walk_errors,
+        "skippedFolders": outcome.skipped.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "stats": {
             "elapsedMs": outcome.elapsed.as_millis() as u64,
             "gitCalls": git.calls(),

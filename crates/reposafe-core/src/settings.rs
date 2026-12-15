@@ -48,9 +48,8 @@ pub struct Settings {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkSettings {
-    /// Folder names to skip, in addition to the built-in ones unless `replace` is set.
+    /// Folder names the walk doesn't enter.
     pub skip: Vec<String>,
-    pub replace: bool,
 }
 
 /// Not read by any check yet: stage 3 uses it for the rebuildable-artifact list.
@@ -125,20 +124,19 @@ impl Settings {
             }
         }
 
-        if let Some(table) = ctx.section(root, "walk", &["skip", "replace"])? {
-            if let Some(item) = table.get("skip") {
-                for (name, span) in ctx.strings(item, "walk.skip")? {
-                    if name.is_empty() || name.contains(['/', '\\']) {
-                        return Err(ctx.invalid(
-                            span,
-                            Some("walk.skip"),
-                            format!("`walk.skip` takes folder names, not paths: `{name}`"),
-                        ));
-                    }
-                    settings.walk.skip.push(name);
+        if let Some(table) = ctx.section(root, "walk", &["skip"])?
+            && let Some(item) = table.get("skip")
+        {
+            for (name, span) in ctx.strings(item, "walk.skip")? {
+                if name.is_empty() || name.contains(['/', '\\']) {
+                    return Err(ctx.invalid(
+                        span,
+                        Some("walk.skip"),
+                        format!("`walk.skip` takes folder names, not paths: `{name}`"),
+                    ));
                 }
+                settings.walk.skip.push(name);
             }
-            settings.walk.replace = ctx.flag(table, "walk.replace")?;
         }
 
         if let Some(table) = ctx.section(root, "ignored_files", &["rebuildable", "replace"])? {
@@ -179,16 +177,12 @@ impl Settings {
         Ok(settings)
     }
 
-    /// The walk options with the built-in skip names extended, or replaced, by `[walk]`.
+    /// The walk options, with the folders `[walk] skip` names left out.
     pub fn walk_options(&self) -> WalkOptions {
-        let mut options = WalkOptions::default();
-        let names = self.walk.skip.iter().map(OsString::from);
-        if self.walk.replace {
-            options.skip_names = names.collect();
-        } else {
-            options.skip_names.extend(names);
+        WalkOptions {
+            skip_names: self.walk.skip.iter().map(OsString::from).collect(),
+            ..WalkOptions::default()
         }
-        options
     }
 
     /// The network options from `[network]`, online by default.
@@ -334,7 +328,7 @@ impl Ctx<'_> {
             .collect()
     }
 
-    /// The `replace` flag of the section named by `key`, such as `walk.replace`.
+    /// The `replace` flag of the section named by `key`, such as `ignored_files.replace`.
     fn flag(&self, table: &dyn TableLike, key: &str) -> Result<bool, SettingsError> {
         let name = key.rsplit('.').next().unwrap_or(key);
         match table.get(name) {
@@ -532,7 +526,7 @@ reason = "old"
             [Path::new("/home/me/code"), Path::new("/home/me/work")]
         );
         assert_eq!(s.walk.skip, ["Dropbox"]);
-        assert!(!s.walk.replace && !s.ignored_files.replace);
+        assert!(!s.ignored_files.replace);
         assert_eq!(s.ignored_files.rebuildable, ["*.egg-info", "vendor/bundle"]);
         assert_eq!((s.network.timeout_secs, s.network.per_host_limit), (30, 2));
         assert_eq!(s.acknowledge.len(), 2);
@@ -597,7 +591,11 @@ reason = "old"
             ("roots = \"~/code\"", 1, "roots"),
             ("roots = [1]", 1, "roots"),
             ("[walk]\nskip = [\"a/b\"]", 2, "walk.skip"),
-            ("[walk]\nreplace = \"yes\"", 2, "walk.replace"),
+            (
+                "[ignored_files]\nreplace = \"yes\"",
+                2,
+                "ignored_files.replace",
+            ),
             ("[network]\ntimeout_secs = 0", 2, "network.timeout_secs"),
             ("[network]\ntimeout_secs = \"x\"", 2, "network.timeout_secs"),
             (
@@ -676,22 +674,18 @@ reason = "old"
     }
 
     #[test]
-    fn walk_skip_extends_the_built_in_names_unless_replaced() {
-        let built_in = WalkOptions::default().skip_names;
-        let extended = parse("[walk]\nskip = [\"Dropbox\"]")
+    fn walk_skip_lists_only_your_folders_and_keeps_the_built_in_ones_shallow() {
+        let defaults = WalkOptions::default();
+        assert!(defaults.skip_names.is_empty());
+        let options = parse("[walk]\nskip = [\"Dropbox\", \"node_modules\"]")
             .unwrap()
             .walk_options();
-        assert_eq!(extended.skip_names.len(), built_in.len() + 1);
-        assert!(built_in.iter().all(|n| extended.skip_names.contains(n)));
-        assert!(extended.skip_names.contains(&OsString::from("Dropbox")));
+        assert_eq!(options.skip_names, ["Dropbox", "node_modules"]);
+        assert_eq!(options.shallow_names, defaults.shallow_names);
+        assert_eq!(options.skip_paths, defaults.skip_paths);
 
-        let replaced = parse("[walk]\nreplace = true\nskip = [\"Dropbox\"]")
-            .unwrap()
-            .walk_options();
-        assert_eq!(replaced.skip_names, [OsString::from("Dropbox")]);
-        assert_eq!(replaced.skip_paths, WalkOptions::default().skip_paths);
-
-        assert_eq!(parse("").unwrap().walk_options().skip_names, built_in);
+        let (line, key, _) = invalid("[walk]\nreplace = true\n");
+        assert_eq!((line, key.as_deref()), (2, Some("walk.replace")));
     }
 
     #[test]

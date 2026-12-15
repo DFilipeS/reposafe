@@ -973,6 +973,7 @@ impl ReposafeApp {
             ),
         };
         let walk_errors = list.walk_errors().to_vec();
+        let skipped = list.skipped().to_vec();
         let errors = self.errors.clone();
         v_flex()
             .gap_2()
@@ -1028,6 +1029,36 @@ impl ReposafeApp {
                             walk_errors.iter().map(|e| {
                                 div().text_sm().child(display_path(Path::new(&e.message)))
                             }),
+                        ),
+                )
+            })
+            .when(!skipped.is_empty(), |d| {
+                let muted = cx.theme().muted_foreground;
+                let title = format!(
+                    "{} skipped by your config, so repos inside weren't checked",
+                    count_of(skipped.len(), "folder", "folders")
+                );
+                d.child(
+                    v_flex()
+                        .id("skipped")
+                        .role(Role::Note)
+                        .aria_label(SharedString::from(title.clone()))
+                        .test_support()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .children(
+                            skipped
+                                .iter()
+                                .map(|p| div().text_sm().child(display_path(p))),
                         ),
                 )
             })

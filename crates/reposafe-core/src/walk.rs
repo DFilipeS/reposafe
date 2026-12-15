@@ -9,7 +9,7 @@ use crate::model::{RepoKind, RepoLocation, WalkError};
 
 /// Folder names below a root that hold rebuildable artifacts. The walk searches them only for
 /// `.git` entries, so a repo inside one is still found, and skips the bare-repo test there.
-pub const DEFAULT_SKIP_NAMES: &[&str] = &[
+pub const SHALLOW_NAMES: &[&str] = &[
     "node_modules",
     "target",
     ".venv",
@@ -41,6 +41,9 @@ pub fn default_skip_paths() -> Vec<PathBuf> {
 pub struct WalkOptions {
     /// Descend into other mounted filesystems below a root.
     pub cross_filesystems: bool,
+    /// Folder names searched only for `.git` entries.
+    pub shallow_names: Vec<OsString>,
+    /// Folder names the walk doesn't enter at all: the `[walk] skip` setting.
     pub skip_names: Vec<OsString>,
     pub skip_paths: Vec<PathBuf>,
     /// Walker threads. 0 lets the walker choose.
@@ -51,7 +54,8 @@ impl Default for WalkOptions {
     fn default() -> Self {
         Self {
             cross_filesystems: false,
-            skip_names: DEFAULT_SKIP_NAMES.iter().map(OsString::from).collect(),
+            shallow_names: SHALLOW_NAMES.iter().map(OsString::from).collect(),
+            skip_names: Vec::new(),
             skip_paths: default_skip_paths(),
             threads: 0,
         }
@@ -66,14 +70,20 @@ impl WalkOptions {
             && !is_bare_repo(path)
     }
 
-    /// Whether a folder between the root and `path` is on the skip list. `depth` counts the
+    /// Whether a folder between the root and `path` is on the shallow list. `depth` counts the
     /// folders below the root, so the root's own name doesn't count.
-    fn inside_skip_listed(&self, path: &Path, depth: usize) -> bool {
+    fn inside_shallow(&self, path: &Path, depth: usize) -> bool {
         path.ancestors()
             .skip(1)
             .take(depth.saturating_sub(1))
             .filter_map(Path::file_name)
-            .any(|name| self.skip_names.iter().any(|s| s == name))
+            .any(|name| self.shallow_names.iter().any(|s| s == name))
+    }
+
+    fn skip_named(&self, folder: &Path) -> bool {
+        folder
+            .file_name()
+            .is_some_and(|name| self.skip_names.iter().any(|s| s == name))
     }
 }
 
@@ -93,23 +103,25 @@ fn is_bare_repo(dir: &Path) -> bool {
 /// Walks `roots` in parallel and calls `on_repo` once per repository as soon as it is found.
 ///
 /// Doesn't follow symlinks, skips `.git` internals and system folders, and keeps descending into
-/// working trees so nested repos are found too. Inside skip-listed folders it reads only folder
-/// listings, to find `.git` entries.
+/// working trees so nested repos are found too. Inside shallow folders it reads only folder
+/// listings, to find `.git` entries. Folders named in `skip_names` below a root aren't entered.
 pub fn walk(
     roots: &[PathBuf],
     options: &WalkOptions,
     on_repo: impl Fn(RepoLocation) + Sync,
     on_error: impl Fn(WalkError) + Sync,
 ) {
-    walk_until(roots, options, || false, on_repo, on_error);
+    walk_until(roots, options, || false, on_repo, |_| {}, on_error);
 }
 
-/// [`walk`] that ends early, on every walker thread, once `stop` returns true.
+/// [`walk`] that ends early, on every walker thread, once `stop` returns true, and calls
+/// `on_skipped` for each folder it doesn't enter because of `skip_names`.
 pub fn walk_until(
     roots: &[PathBuf],
     options: &WalkOptions,
     stop: impl Fn() -> bool + Sync,
     on_repo: impl Fn(RepoLocation) + Sync,
+    on_skipped: impl Fn(PathBuf) + Sync,
     on_error: impl Fn(WalkError) + Sync,
 ) {
     let Some((first, rest)) = roots.split_first() else {
@@ -145,6 +157,7 @@ pub fn walk_until(
     builder.build_parallel().run(|| {
         let report = &report;
         let on_error = &on_error;
+        let on_skipped = &on_skipped;
         let options = &walk_options;
         let stop = &stop;
         Box::new(move |result| {
@@ -176,8 +189,13 @@ pub fn walk_until(
                 }
                 return WalkState::Skip;
             }
+            if file_type.is_dir() && entry.depth() > 0 && options.skip_named(path) {
+                tracing::debug!(path = %path.display(), "skipped by config");
+                on_skipped(path.to_path_buf());
+                return WalkState::Skip;
+            }
             if file_type.is_dir()
-                && !options.inside_skip_listed(path, entry.depth())
+                && !options.inside_shallow(path, entry.depth())
                 && is_bare_repo(path)
             {
                 report(path, RepoKind::Bare);
@@ -189,8 +207,8 @@ pub fn walk_until(
 }
 
 /// Whether a walk of `roots` passes through `path`, judged from the folders above it rather than
-/// by path prefix: the walk doesn't enter bare repos, `.git` folders, system folders or, without
-/// `cross_filesystems`, other filesystems. Costs a few stats, so use it only for repos found
+/// by path prefix: the walk doesn't enter bare repos, `.git` folders, system folders, folders
+/// named in `skip_names` or, without `cross_filesystems`, other filesystems. Costs a few stats, so use it only for repos found
 /// another way, such as linked worktrees.
 pub(crate) fn walk_reaches(roots: &[PathBuf], options: &WalkOptions, path: &Path) -> bool {
     roots.iter().any(|root| {
@@ -213,6 +231,7 @@ pub(crate) fn walk_reaches(roots: &[PathBuf], options: &WalkOptions, path: &Path
                 .skip_paths
                 .iter()
                 .any(|skip| same_path(skip, folder))
+                || options.skip_named(folder)
                 || root_device.is_some_and(|d| device_num(folder).map_or(true, |n| n != d))
             {
                 return false;

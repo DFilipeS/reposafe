@@ -94,7 +94,7 @@ The text report lists every repository that isn't safe, sorted by path, with one
 | `-h, --help` | Print help. |
 | `-V, --version` | Print the version. |
 
-reposafe starts checking repositories while it is still finding them. It skips folders such as `node_modules`, `target`, `.venv` and system folders, doesn't follow symlinks, and stays on one filesystem unless you pass `--cross-filesystems`. In a skipped folder it still looks for `.git` entries, so a repository inside `node_modules` is found.
+reposafe starts checking repositories while it is still finding them. It skips folders such as `node_modules`, `target`, `.venv` and system folders, doesn't follow symlinks, and stays on one filesystem unless you pass `--cross-filesystems`. In those built-in folders it still looks for `.git` entries, so a repository inside `node_modules` is found. Folders you list in `[walk] skip` are different: reposafe doesn't look inside them at all, and the report lists each one it left out.
 
 By default, reposafe runs `git ls-remote` once per unique remote URL and compares the server's branches and tags with yours. A commit counts as pushed only when a server has it. Git never prompts: your credential helper and SSH agent still work, but a password prompt fails instead of waiting.
 
@@ -162,10 +162,8 @@ A missing default file is fine. A file you name with `--config` must exist. An u
 roots = ["~/code", "~/work"]
 
 [walk]
-# Folder names to skip, added to the built-in list (node_modules, target, .venv, ...).
-# Set `replace = true` to use only your own list.
+# Folder names to ignore, with everything inside them.
 skip = ["Dropbox"]
-# replace = true
 
 [ignored_files]
 # Ignored files that are safe to lose, added to the built-in list.
@@ -184,7 +182,9 @@ findings = ["all"]
 reason = "Clone for code review only"
 ```
 
-Repositories can't change how reposafe judges them, so there's no per-repository config. A `walk.skip` entry only makes the walk look for `.git` entries inside that folder, so it saves time but never hides a repository.
+Repositories can't change how reposafe judges them, so there's no per-repository config.
+
+A `walk.skip` entry ignores every folder with that name below a root, and everything inside it, so repositories there aren't checked. A folder you pass as a root is scanned even if its name is listed. Skipped folders never disappear silently: the text report names each one and adds "N folders skipped by config" to the summary, and the JSON report lists them under `skippedFolders`. A repository found inside a skipped folder of another repository's working tree still shows as untracked work in that outer repository. To ignore `node_modules` completely instead of searching it for `.git` entries, add it to `skip`.
 
 ### Acknowledgements
 
@@ -194,7 +194,7 @@ Acknowledged findings never disappear. The text report and the JSON report still
 
 ## Known limits
 
-- A bare repository inside a skipped folder such as `node_modules` isn't found.
+- A bare repository inside a built-in folder such as `node_modules` isn't found.
 - A repository whose own config defines a Git filter driver, such as git-crypt or `git lfs install --local`, can show false unstaged changes, because reposafe switches those drivers off.
 - Repositories that use Git LFS are "not verified". reposafe doesn't compare LFS objects with the server.
 - reposafe doesn't look at the reflog, so work dropped by `reset --hard`, `rebase -i` or `git branch -D` isn't reported.

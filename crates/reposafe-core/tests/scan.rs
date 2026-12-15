@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use reposafe_core::fixture::{Fixture, git, server, write};
-use reposafe_core::{FindingKind, Git, RepoKind, RepoReport, ScanEvent, ScanOptions, scan};
+use reposafe_core::{
+    FindingKind, Git, RepoKind, RepoReport, ScanEvent, ScanOptions, WalkOptions, scan,
+};
 
 fn scan_all(roots: &[PathBuf]) -> Vec<RepoReport> {
     let options = ScanOptions {
@@ -233,6 +235,36 @@ fn repos_inside_skip_listed_folders_are_scanned_whether_or_not_ignored() {
         );
     }
     assert_eq!(found.len(), 6, "{found:#?}");
+}
+
+#[test]
+fn a_skipped_folder_is_reported_and_a_repo_inside_one_counts_as_untracked_work() {
+    let fx = Fixture::new();
+    let app = fx.repo("app");
+    fx.repo("app/Dropbox/notes");
+    let options = ScanOptions {
+        roots: vec![fx.scan_root.clone()],
+        walk: WalkOptions {
+            skip_names: vec!["Dropbox".into()],
+            ..WalkOptions::default()
+        },
+        ..ScanOptions::default()
+    };
+    let mut reports = Vec::new();
+    let mut skipped = Vec::new();
+    for event in scan(Git::detect().unwrap(), options) {
+        match event {
+            ScanEvent::Checked(report) => reports.push(report),
+            ScanEvent::Skipped(path) => skipped.push(path),
+            _ => {}
+        }
+    }
+    assert_eq!(skipped, [app.join("Dropbox")]);
+    assert_eq!(
+        summary(&reports),
+        [(app, RepoKind::WorkTree, vec![FindingKind::Untracked])]
+    );
+    assert_eq!(reports[0].findings[0].details, ["Dropbox/notes/"]);
 }
 
 /// A filesystem mounted at a folder for the life of the value, so a test can put a repo on

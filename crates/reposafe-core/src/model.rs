@@ -271,6 +271,8 @@ pub enum ScanEvent {
     Found(RepoLocation),
     Checked(RepoReport),
     WalkError(WalkError),
+    /// A folder the walk didn't enter because `[walk] skip` names it. Repos inside weren't checked.
+    Skipped(PathBuf),
 }
 
 #[cfg(test)]
